@@ -12,6 +12,13 @@ from browsergym.core.action.highlevel import ACTION_SUBSETS
 
 from polyskill.utils.image_utils import download_image_as_numpy_array
 from polyskill.agents.agent.asi_utils.custom_action import CustomActionSet
+from polyskill.agents.agent.asi_utils.semantic_actions import (
+    click_located,
+    fill_located,
+    locate_element,
+    locate_elements,
+    select_option_located,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +92,19 @@ def initialize_custom_action_set(action_file_path: Optional[str] = None) -> Cust
     Returns:
         Configured CustomActionSet instance
     """
-    custom_actions = ACTION_SUBSETS["webarena"]
+    # Copy the BrowserGym subset before appending learned actions. ACTION_SUBSETS
+    # is process-global; mutating it makes later agent construction see the same
+    # injected action twice and fail with "Duplicated action".
+    custom_actions = list(ACTION_SUBSETS["webarena"])
+    custom_actions.extend(
+        [locate_element, locate_elements, fill_located, click_located, select_option_located]
+    )
     
     # Load dynamic actions from file if provided
     if action_file_path:
         try:
             new_actions = load_actions_from_file(action_file_path)
-            custom_actions += new_actions
+            custom_actions.extend(new_actions)
             logger.info(f"Added {len(new_actions)} custom actions from {action_file_path}")
         except (FileNotFoundError, ImportError) as e:
             logger.warning(f"Could not load custom actions: {e}")

@@ -15,6 +15,7 @@ Key: threads=1 to ensure sequential execution.
 """
 
 import yaml
+import os
 import fire
 import logging
 
@@ -275,6 +276,13 @@ class SkillInductionEvaluator:
                                 agent_config.skill_induction_config['current_skills'] = current_skills
                                 agent_config.skill_induction_config['storage_path'] = storage_path
 
+                                # If polymorphic skills were exported as custom actions,
+                                # load them into the HSM action set for this task.
+                                polymorphic_action_file = os.path.join(storage_path, "induced_polymorphic_actions.py")
+                                if os.path.exists(polymorphic_action_file):
+                                    agent_config.action_file_path = polymorphic_action_file
+                                    print(f"  Polymorphic action file injected: {polymorphic_action_file}")
+
                                 print(f"  Available skills injected into agent: {skill_count}")
                                 if skill_count > 0:
                                     summary = get_skills_summary(storage_path)
@@ -312,6 +320,16 @@ class SkillInductionEvaluator:
                             print(f"  LLM Judge: SUCCESS - Learned skill: {skill.name}")
                             if judge_method == 'webjudge_online_mind2web':
                                 print(f"    Mind2Web evaluation passed with score threshold {score_threshold}")
+                            if self.skill_config.get("use_polymorphism", False):
+                                try:
+                                    from pathlib import Path
+                                    from polyskill.core.polymorphic_action_exporter import export_actions
+
+                                    exported_path = export_actions(Path(storage_path))
+                                    agent_config.action_file_path = str(exported_path)
+                                    print(f"  Polymorphic actions exported for next task: {exported_path}")
+                                except Exception as e:
+                                    print(f"  - Warning: Could not export polymorphic actions: {e}")
                             # Update agent with new skills immediately
                             try:
                                 from polyskill.skill_induction.online_hook import get_current_skills

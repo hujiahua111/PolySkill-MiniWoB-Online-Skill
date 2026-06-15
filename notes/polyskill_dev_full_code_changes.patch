@@ -1,0 +1,2809 @@
+diff --git a/polyskill/agents/__init__.py b/polyskill/agents/__init__.py
+index bc02b5f..f474b1a 100644
+--- a/polyskill/agents/__init__.py
++++ b/polyskill/agents/__init__.py
+@@ -69,6 +69,11 @@ def make_agent(agent_config):
+     _set("min_skill_complexity")
+     _set("max_skill_complexity")
+ 
++    # Avoid double-exporting learned skills when an explicit action_file_path
++    # is already provided by an external polymorphic-skill exporter.
++    if getattr(agent_config, "action_file_path", None):
++        kwargs["auto_export_skills"] = False
++
+     return HsmV3ASIAgentWithInduction(**kwargs)
+ 
+ 
+diff --git a/polyskill/agents/agent/asi_utils/custom_action.py b/polyskill/agents/agent/asi_utils/custom_action.py
+index 2551752..2069721 100644
+--- a/polyskill/agents/agent/asi_utils/custom_action.py
++++ b/polyskill/agents/agent/asi_utils/custom_action.py
+@@ -11,6 +11,9 @@ from browsergym.core.action.highlevel import (
+ )
+ 
+ from dataclasses import dataclass
++
++from polyskill.agents.agent.asi_utils import semantic_actions as semantic_actions_module
++
+ @dataclass
+ class HighLevelAction:
+     # entrypoint: callable
+@@ -110,6 +113,22 @@ if demo_mode is None:
+ {inspect.getsource(func)}
+ 
+ 
++"""
++
++        # Semantic actions depend on private helper functions/constants. The
++        # BrowserGym action executor receives a generated Python program, so
++        # those dependencies must be included explicitly alongside the public
++        # action functions.
++        self.python_includes += f"""\
++_BROWSERGYM_BID_ATTR = {semantic_actions_module._BROWSERGYM_BID_ATTR!r}
++
++
++{inspect.getsource(semantic_actions_module._normalize_role)}
++
++
++{inspect.getsource(semantic_actions_module._semantic_bid_candidates_from_dom)}
++
++
+ """
+ 
+         self._parse_and_include_actions(allowed_actions, self.action_set)
+@@ -305,4 +324,4 @@ Only a single action can be provided at once."""
+         # return the constructed python code
+         final_code = python_code + program
+         
+-        return final_code
+\ No newline at end of file
++        return final_code
+diff --git a/polyskill/agents/agent/asi_utils/utils.py b/polyskill/agents/agent/asi_utils/utils.py
+index 18eb9ba..d3eab13 100644
+--- a/polyskill/agents/agent/asi_utils/utils.py
++++ b/polyskill/agents/agent/asi_utils/utils.py
+@@ -12,6 +12,13 @@ from browsergym.core.action.highlevel import ACTION_SUBSETS
+ 
+ from polyskill.utils.image_utils import download_image_as_numpy_array
+ from polyskill.agents.agent.asi_utils.custom_action import CustomActionSet
++from polyskill.agents.agent.asi_utils.semantic_actions import (
++    click_located,
++    fill_located,
++    locate_element,
++    locate_elements,
++    select_option_located,
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -85,13 +92,19 @@ def initialize_custom_action_set(action_file_path: Optional[str] = None) -> Cust
+     Returns:
+         Configured CustomActionSet instance
+     """
+-    custom_actions = ACTION_SUBSETS["webarena"]
++    # Copy the BrowserGym subset before appending learned actions. ACTION_SUBSETS
++    # is process-global; mutating it makes later agent construction see the same
++    # injected action twice and fail with "Duplicated action".
++    custom_actions = list(ACTION_SUBSETS["webarena"])
++    custom_actions.extend(
++        [locate_element, locate_elements, fill_located, click_located, select_option_located]
++    )
+     
+     # Load dynamic actions from file if provided
+     if action_file_path:
+         try:
+             new_actions = load_actions_from_file(action_file_path)
+-            custom_actions += new_actions
++            custom_actions.extend(new_actions)
+             logger.info(f"Added {len(new_actions)} custom actions from {action_file_path}")
+         except (FileNotFoundError, ImportError) as e:
+             logger.warning(f"Could not load custom actions: {e}")
+@@ -250,4 +263,4 @@ class ASIAgentMixin:
+         self.html_history = state_dict.get("html_history", [])
+         self.screenshot_history = state_dict.get("screenshot_history", [])
+         self.trace = state_dict.get("trace", [])
+-        self.action_history = state_dict.get("action_history", []) 
+\ No newline at end of file
++        self.action_history = state_dict.get("action_history", []) 
+diff --git a/polyskill/agents/agent/hsm_agent.py b/polyskill/agents/agent/hsm_agent.py
+index 678ec4a..d9a36bb 100644
+--- a/polyskill/agents/agent/hsm_agent.py
++++ b/polyskill/agents/agent/hsm_agent.py
+@@ -13,6 +13,9 @@ usable trajectory.
+ from __future__ import annotations
+ 
+ import logging
++import os
++import json
++from pathlib import Path
+ from typing import Any, Dict, List, Optional, Tuple, Type
+ 
+ from polyskill.agents.base import Agent, BasicFMAgent
+@@ -83,6 +86,16 @@ The immediate subtask to accomplish right now is:
+ Here is the set of actions you can use, given as Python function documentation:
+ {actions}
+ 
++Action selection rule:
++- Learned skill actions are reusable shortcuts, not mandatory choices.
++- If a learned skill matches the current subtask, its signature arguments can be
++  inferred from the goal or current page, and the current page contains the
++  elements that skill needs, prefer calling that learned skill.
++- Otherwise use primitive BrowserGym actions or semantic locator actions such as
++  fill_located, click_located, and select_option_located.
++- Do not call a learned skill when its required arguments or target elements are
++  ambiguous.
++
+ Here is the current accessibility tree of the page (numbers in [] are element
+ bids you pass as string arguments):
+ {axtree}
+@@ -144,11 +157,55 @@ class _ExecutorAgent(BasicFMAgent):
+                 error=err,
+             )
+             response = self.act_model(prompt)
+-            action = self.extract_action(response)
++            extracted_action = self.extract_action(response)
++            action = extracted_action
++            used_fallback = False
+             if not action:
+                 action = "noop()"
++                used_fallback = True
++
++            debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
++            if debug_dir:
++                out_dir = Path(debug_dir).expanduser()
++                out_dir.mkdir(parents=True, exist_ok=True)
++                idx = len(list(out_dir.glob("executor_debug_*.json"))) + 1
++                payload = {
++                    "kind": "executor_debug",
++                    "goal": goal,
++                    "subtask": subtask,
++                    "prompt": prompt,
++                    "response": response,
++                    "extracted_action": extracted_action,
++                    "final_action": action,
++                    "used_fallback": used_fallback,
++                    "last_action_error": obs.get("last_action_error") if isinstance(obs, dict) else None,
++                }
++                (out_dir / f"executor_debug_{idx:04d}.json").write_text(
++                    json.dumps(payload, ensure_ascii=False, indent=2, default=str),
++                    encoding="utf-8",
++                )
++
+             return action, meta
+         except Exception as e:  # noqa: BLE001 - never break the rollout
++            debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
++            if debug_dir:
++                out_dir = Path(debug_dir).expanduser()
++                out_dir.mkdir(parents=True, exist_ok=True)
++                idx = len(list(out_dir.glob("executor_debug_*.json"))) + 1
++                payload = {
++                    "kind": "executor_debug",
++                    "goal": goal if "goal" in locals() else None,
++                    "subtask": subtask,
++                    "prompt": prompt if "prompt" in locals() else None,
++                    "response": response if "response" in locals() else None,
++                    "exception": repr(e),
++                    "final_action": "noop()",
++                    "used_fallback": True,
++                }
++                (out_dir / f"executor_debug_{idx:04d}.json").write_text(
++                    json.dumps(payload, ensure_ascii=False, indent=2, default=str),
++                    encoding="utf-8",
++                )
+             logger.warning("Executor act failed (%s); emitting noop().", e)
+             return "noop()", meta
+ 
+diff --git a/polyskill/agents/agent/vlm_based.py b/polyskill/agents/agent/vlm_based.py
+index 360fbe2..c05b609 100644
+--- a/polyskill/agents/agent/vlm_based.py
++++ b/polyskill/agents/agent/vlm_based.py
+@@ -10,6 +10,7 @@ import os
+ from typing import Type, Optional, Dict, Any, List, Tuple
+ from copy import deepcopy
+ from datetime import datetime
++from pathlib import Path
+ 
+ from polyskill.agents.agent.hsm_agent import HsmV3ASIAgent, _ExecutorAgent
+ from polyskill.model import FoundationModel
+@@ -104,6 +105,12 @@ class HsmV3ASIAgentWithInduction(HsmV3ASIAgent):
+             min_skill_complexity: Minimum actions per skill
+             max_skill_complexity: Maximum actions per skill
+         """
++        if action_file_path and Path(action_file_path).exists() and auto_export_skills:
++            logger.info(
++                "Using explicit action file %s; disabling internal skill auto-export.",
++                action_file_path,
++            )
++            auto_export_skills = False
+         
+         # Initialize the base agent
+         super().__init__(
+@@ -351,4 +358,4 @@ def create_skill_inducing_hsm_agent(
+         **kwargs
+     )
+     
+-    return agent 
+\ No newline at end of file
++    return agent 
+diff --git a/polyskill/core/inducers/llm_inducer.py b/polyskill/core/inducers/llm_inducer.py
+index 61bba4a..1f90595 100644
+--- a/polyskill/core/inducers/llm_inducer.py
++++ b/polyskill/core/inducers/llm_inducer.py
+@@ -25,6 +25,13 @@ class LLMProvider(Enum):
+     OPENAI = "openai"
+     ANTHROPIC = "anthropic"
+     LITELLM = "litellm"
++    OPENAI_COMPATIBLE = "openai-compatible"
++    OPENAI_COMPATIBLE_UNDERSCORE = "openai_compatible"
++    OSS = "oss"
++    LOCAL = "local"
++    SGLANG = "sglang"
++    VLLM = "vllm"
++    OPENROUTER = "openrouter"
+ 
+ 
+ @dataclass
+@@ -420,4 +427,4 @@ def login_to_site(page, username: str, password: str):
+                 self.logger.warning(f"Skill {skill.name} has syntax error: {e}")
+                 return False
+         
+-        return True
+\ No newline at end of file
++        return True
+diff --git a/polyskill/core/inducers/polymorphic_inducer.py b/polyskill/core/inducers/polymorphic_inducer.py
+index 2f206f7..eef368f 100644
+--- a/polyskill/core/inducers/polymorphic_inducer.py
++++ b/polyskill/core/inducers/polymorphic_inducer.py
+@@ -235,15 +235,7 @@ class PolymorphicInducer(LLMBasedInducer):
+             return responses
+ 
+         try:
+-            if hasattr(self.llm_client, "completion"):  # litellm module
+-                resp = self.llm_client.completion(
+-                    model=self.llm_config.model_name,
+-                    messages=messages,
+-                    temperature=self.llm_config.temperature,
+-                    max_tokens=self.llm_config.max_tokens,
+-                )
+-                responses.append(resp.choices[0].message.content)
+-            elif hasattr(self.llm_client, "generate"):  # FoundationModel
++            if hasattr(self.llm_client, "generate"):  # FoundationModel
+                 out = self.llm_client.generate(
+                     messages=messages,
+                     max_tokens=self.llm_config.max_tokens,
+@@ -253,6 +245,14 @@ class PolymorphicInducer(LLMBasedInducer):
+                     responses.extend(out)
+                 else:
+                     responses.append(out)
++            elif hasattr(self.llm_client, "completion"):  # litellm module
++                resp = self.llm_client.completion(
++                    model=self.llm_config.model_name,
++                    messages=messages,
++                    temperature=self.llm_config.temperature,
++                    max_tokens=self.llm_config.max_tokens,
++                )
++                responses.append(resp.choices[0].message.content)
+         except Exception as e:
+             self.logger.error(f"Polymorphic induction: LLM call failed: {e}")
+             raise
+diff --git a/polyskill/core/online_hook.py b/polyskill/core/online_hook.py
+index 4e5a96b..a80fb69 100644
+--- a/polyskill/core/online_hook.py
++++ b/polyskill/core/online_hook.py
+@@ -117,6 +117,39 @@ def _trajectory_action_strings(trajectory_data: Any) -> list:
+     return actions
+ 
+ 
++def _trajectory_action_context_strings(trajectory_data: Any) -> list:
++    """Extract action strings enriched with saved bid semantics when available."""
++    if not hasattr(trajectory_data, "steps"):
++        return _trajectory_action_strings(trajectory_data)
++
++    enriched = []
++    for step in getattr(trajectory_data, "steps", []) or []:
++        action = (step or {}).get("action")
++        if not action:
++            continue
++        action = str(action).strip()
++        obs = (step or {}).get("obs") or {}
++        semantics = obs.get("action_bid_semantics") or {}
++        if semantics:
++            parts = []
++            for bid, info in semantics.items():
++                role = info.get("role", "")
++                name = info.get("name") or info.get("text") or ""
++                raw = info.get("raw", "")
++                label = f"bid {bid}"
++                if role:
++                    label += f" role={role!r}"
++                if name:
++                    label += f" name={name!r}"
++                if raw:
++                    label += f" raw={raw!r}"
++                parts.append(label)
++            if parts:
++                action = f"{action}  # bid semantics: {'; '.join(parts)}"
++        enriched.append(action)
++    return enriched or _trajectory_action_strings(trajectory_data)
++
++
+ def _induce_polymorphic_skill(skill_inducer, trajectory_data: Any, task: str,
+                               skill_config: Dict[str, Any]):
+     """Drive the polymorphic inducer for a single trajectory.
+@@ -124,7 +157,7 @@ def _induce_polymorphic_skill(skill_inducer, trajectory_data: Any, task: str,
+     Resolves ``domain``/``site`` from skill_config (falling back to trajectory metadata),
+     then calls :meth:`PolymorphicInducer.induce`.
+     """
+-    action_strings = _trajectory_action_strings(trajectory_data)
++    action_strings = _trajectory_action_context_strings(trajectory_data)
+     if not action_strings:
+         logger.warning("Polymorphic induction: no actions in trajectory")
+         return None
+@@ -219,6 +252,60 @@ def _save_judge_result(trajectory_path: str, result: dict, success: bool):
+         logger.error(f"Failed to save judge result: {e}")
+ 
+ 
++def _persist_polymorphic_skill(storage_path: str, skill: Any, task: str) -> None:
++    """Persist a PolymorphicInducer skill for inspection and later reuse.
++
++    The dev branch's PolymorphicInducer returns a Skill object but does not
++    write it to disk. The online runner expects skills to be discoverable from
++    storage_path before the next task. This helper records both JSON metadata
++    and the generated Python source.
++    """
++    import json
++    from datetime import datetime
++    from pathlib import Path
++
++    root = Path(storage_path)
++    root.mkdir(parents=True, exist_ok=True)
++    source_dir = root / "polymorphic_sources"
++    source_dir.mkdir(parents=True, exist_ok=True)
++
++    name = getattr(skill, "name", "unnamed_skill")
++    content = getattr(skill, "content", "")
++    metadata = getattr(skill, "metadata", None)
++    extra = getattr(metadata, "extra", {}) if metadata is not None else {}
++
++    source_path = source_dir / f"{name}.py"
++    source_path.write_text(content or "")
++
++    record = {
++        "id": getattr(skill, "id", name),
++        "name": name,
++        "description": getattr(skill, "description", ""),
++        "task_examples": getattr(skill, "task_examples", [task]),
++        "content_file": str(source_path),
++        "metadata": {
++            "source": getattr(metadata, "source", None) if metadata is not None else None,
++            "tags": list(getattr(metadata, "tags", []) or []) if metadata is not None else [],
++            "extra": extra,
++        },
++        "created": datetime.now().isoformat(),
++    }
++
++    skills_file = root / "polymorphic_skills.json"
++    if skills_file.exists():
++        try:
++            data = json.loads(skills_file.read_text())
++        except Exception:
++            data = {"skills": []}
++    else:
++        data = {"skills": []}
++
++    existing = [s for s in data.get("skills", []) if s.get("id") != record["id"]]
++    existing.append(record)
++    data["skills"] = existing
++    skills_file.write_text(json.dumps(data, ensure_ascii=False, indent=2))
++
++
+ async def process_task_for_skills(
+     trajectory_path: str,
+     task: str,
+@@ -302,6 +389,8 @@ async def process_task_for_skills(
+             skill = skill_inducer.induce_skill(trajectory_data, task)
+ 
+         if skill:
++            if use_polymorphism:
++                _persist_polymorphic_skill(storage_path, skill, task)
+             success_count = getattr(
+                 skill, "success_count", getattr(getattr(skill, "metadata", None), "success_count", 1)
+             )
+@@ -365,6 +454,15 @@ def process_task_for_skills_sync(
+ def get_current_skills(storage_path: str = "./learned_skills/") -> list:
+     """Get current skills for an agent to use."""
+     try:
++        import json
++        from pathlib import Path
++
++        poly_file = Path(storage_path) / "polymorphic_skills.json"
++        if poly_file.exists():
++            skills = json.loads(poly_file.read_text()).get("skills", [])
++            logger.info(f"Loaded {len(skills)} polymorphic skills for agent")
++            return skills
++
+         skill_inducer = get_skill_inducer(storage_path=storage_path)
+         skills = skill_inducer.get_skills()
+         logger.info(f"Loaded {len(skills)} skills for agent")
+@@ -377,8 +475,26 @@ def get_current_skills(storage_path: str = "./learned_skills/") -> list:
+ def get_skills_summary(storage_path: str = "./learned_skills/") -> str:
+     """Get a summary of current skills."""
+     try:
++        import json
++        from pathlib import Path
++
++        poly_file = Path(storage_path) / "polymorphic_skills.json"
++        if poly_file.exists():
++            skills = json.loads(poly_file.read_text()).get("skills", [])
++            if not skills:
++                return "No polymorphic skills available"
++
++            lines = [f"Total polymorphic skills: {len(skills)}"]
++            for i, skill in enumerate(skills, 1):
++                extra = skill.get("metadata", {}).get("extra", {})
++                cls = extra.get("abstract_class", "AbstractSite")
++                method = extra.get("method_name", skill.get("name", "unknown"))
++                desc = skill.get("description", "")
++                lines.append(f"{i}. {cls}.{method}: {desc}")
++            return "\n".join(lines)
++
+         skill_inducer = get_skill_inducer(storage_path=storage_path)
+         return skill_inducer.export_skills_summary()
+     except Exception as e:
+         logger.error(f"Failed to get skills summary: {e}")
+-        return "No skills available"
+\ No newline at end of file
++        return "No skills available"
+diff --git a/polyskill/evaluation/eval_loop.py b/polyskill/evaluation/eval_loop.py
+index b1a1e61..b74273f 100644
+--- a/polyskill/evaluation/eval_loop.py
++++ b/polyskill/evaluation/eval_loop.py
+@@ -8,12 +8,14 @@ written, so the downstream judge always has a trajectory to read -- even on fail
+ from __future__ import annotations
+ 
+ import gzip
++import ast
+ import json
+ import logging
+ import os
+ import pickle
++import re
+ import time
+-from typing import List, Optional
++from typing import Any, Dict, List, Optional
+ 
+ import gymnasium as gym  # module global so tests can monkeypatch eval_loop.gym.make
+ 
+@@ -49,6 +51,92 @@ def _extract_goal(obs: dict) -> str:
+     return "\n".join(parts)
+ 
+ 
++def _extract_axtree(obs: dict) -> str:
++    """Extract the accessibility tree text used by the agent, if available."""
++    txt = obs.get("axtree_txt")
++    if txt:
++        return str(txt)
++    axtree_object = obs.get("axtree_object")
++    if axtree_object is not None:
++        try:
++            from browsergym.utils.obs import flatten_axtree_to_str
++
++            return flatten_axtree_to_str(axtree_object)
++        except Exception:  # noqa: BLE001 - trajectory logging is best-effort
++            return str(axtree_object)
++    return ""
++
++
++_AXTREE_BID_FIRST_RE = re.compile(
++    r"^\s*\[(?P<bid>[^\]]+)\]\s+(?P<role>[A-Za-z][\w-]*)(?:\s+'(?P<name>[^']*)')?(?P<rest>.*)$"
++)
++_AXTREE_BID_LAST_RE = re.compile(
++    r"^\s*(?P<role>[A-Za-z][\w-]*)(?:\s+'(?P<name>[^']*)')?.*?\[(?P<bid>[^\]]+)\]\s*$"
++)
++_AXTREE_STATIC_TEXT_RE = re.compile(r"^\s*StaticText\s+'(?P<text>[^']+)'.*$")
++
++
++def _parse_bid_semantics(axtree: str) -> Dict[str, Dict[str, str]]:
++    """Parse BrowserGym accessibility-tree lines into ``bid -> semantics``."""
++    bid_map: Dict[str, Dict[str, str]] = {}
++    recent_text_by_depth: Dict[int, str] = {}
++    recent_leaf_text = ""
++    for line in (axtree or "").splitlines():
++        depth = len(line) - len(line.lstrip("\t "))
++        static_match = _AXTREE_STATIC_TEXT_RE.match(line)
++        if static_match:
++            recent_leaf_text = static_match.group("text").strip()
++            recent_text_by_depth[depth] = recent_leaf_text
++            continue
++
++        match = _AXTREE_BID_FIRST_RE.match(line) or _AXTREE_BID_LAST_RE.match(line)
++        if not match:
++            continue
++        bid = match.group("bid").strip()
++        role = (match.group("role") or "").strip()
++        name = (match.group("name") or "").strip()
++        context = ""
++        for parent_depth in range(depth - 1, -1, -1):
++            if recent_text_by_depth.get(parent_depth):
++                context = recent_text_by_depth[parent_depth]
++                break
++        if not context and recent_leaf_text:
++            context = recent_leaf_text
++        raw = line.strip()
++        bid_map[bid] = {
++            "role": role,
++            "name": name,
++            "text": name or context,
++            "context": context,
++            "raw": raw,
++        }
++    return bid_map
++
++
++def _extract_action_bids(action: str) -> List[str]:
++    """Return string BID arguments used by common BrowserGym action calls."""
++    bid_actions = {"click", "fill", "hover", "select_option", "focus", "dblclick", "clear"}
++    bids: List[str] = []
++    try:
++        tree = ast.parse(action)
++    except SyntaxError:
++        return bids
++    for node in ast.walk(tree):
++        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
++            continue
++        if node.func.id not in bid_actions or not node.args:
++            continue
++        first = node.args[0]
++        if isinstance(first, ast.Constant) and isinstance(first.value, str):
++            bids.append(first.value)
++    return bids
++
++
++def _build_action_bid_semantics(action: str, bid_map: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, str]]:
++    """Attach semantics only for BIDs actually used by this step's action."""
++    return {bid: bid_map[bid] for bid in _extract_action_bids(action) if bid in bid_map}
++
++
+ def run_example(
+     env_id: str,
+     task_kwargs: Optional[dict],
+@@ -113,14 +201,24 @@ def run_example(
+             goal = _extract_goal(obs)
+             screenshot = obs.get("screenshot")
+             err = obs.get("last_action_error", "")
++            axtree = _extract_axtree(obs)
++            bid_semantics = _parse_bid_semantics(axtree)
+ 
+             action, agent_info = agent.get_action(obs)
++            action_bid_semantics = _build_action_bid_semantics(action, bid_semantics)
+ 
+             step = {
+                 "step": i,
+                 "action": action,
+                 "reward": 0.0,
+-                "obs": {"goal": goal, "screenshot": screenshot, "last_action_error": err},
++                "obs": {
++                    "goal": goal,
++                    "screenshot": screenshot,
++                    "last_action_error": err,
++                    "axtree_txt": axtree,
++                    "bid_semantics": bid_semantics,
++                    "action_bid_semantics": action_bid_semantics,
++                },
+             }
+             with gzip.open(os.path.join(out_dir, f"step_{i}.pkl.gz"), "wb") as f:
+                 pickle.dump(step, f)
+diff --git a/polyskill/experiments/run_eval_with_skill_induction.py b/polyskill/experiments/run_eval_with_skill_induction.py
+index 1e88440..e495056 100755
+--- a/polyskill/experiments/run_eval_with_skill_induction.py
++++ b/polyskill/experiments/run_eval_with_skill_induction.py
+@@ -15,6 +15,7 @@ Key: threads=1 to ensure sequential execution.
+ """
+ 
+ import yaml
++import os
+ import fire
+ import logging
+ 
+@@ -275,6 +276,13 @@ class SkillInductionEvaluator:
+                                 agent_config.skill_induction_config['current_skills'] = current_skills
+                                 agent_config.skill_induction_config['storage_path'] = storage_path
+ 
++                                # If polymorphic skills were exported as custom actions,
++                                # load them into the HSM action set for this task.
++                                polymorphic_action_file = os.path.join(storage_path, "induced_polymorphic_actions.py")
++                                if os.path.exists(polymorphic_action_file):
++                                    agent_config.action_file_path = polymorphic_action_file
++                                    print(f"  Polymorphic action file injected: {polymorphic_action_file}")
++
+                                 print(f"  Available skills injected into agent: {skill_count}")
+                                 if skill_count > 0:
+                                     summary = get_skills_summary(storage_path)
+@@ -312,6 +320,16 @@ class SkillInductionEvaluator:
+                             print(f"  LLM Judge: SUCCESS - Learned skill: {skill.name}")
+                             if judge_method == 'webjudge_online_mind2web':
+                                 print(f"    Mind2Web evaluation passed with score threshold {score_threshold}")
++                            if self.skill_config.get("use_polymorphism", False):
++                                try:
++                                    from pathlib import Path
++                                    from polyskill.core.polymorphic_action_exporter import export_actions
++
++                                    exported_path = export_actions(Path(storage_path))
++                                    agent_config.action_file_path = str(exported_path)
++                                    print(f"  Polymorphic actions exported for next task: {exported_path}")
++                                except Exception as e:
++                                    print(f"  - Warning: Could not export polymorphic actions: {e}")
+                             # Update agent with new skills immediately
+                             try:
+                                 from polyskill.skill_induction.online_hook import get_current_skills
+diff --git a/polyskill/model/fm.py b/polyskill/model/fm.py
+index 3f05d4c..8c96e85 100644
+--- a/polyskill/model/fm.py
++++ b/polyskill/model/fm.py
+@@ -8,7 +8,8 @@ Routes all four supported models through litellm:
+         (POLYSKILL_OSS_API_BASE / POLYSKILL_OSS_API_KEY) — SGLang or OpenRouter.
+ """
+ from __future__ import annotations
+-import os, base64
++import os, base64, json
++from pathlib import Path
+ from typing import Any, Optional, Union, List
+ from io import BytesIO
+ 
+@@ -19,7 +20,7 @@ _OSS_NAME_MAP = {
+     "qwen3-coder-480b-a35b": os.getenv("POLYSKILL_QWEN_SERVED_NAME", "qwen3-coder-480b-a35b"),
+     "glm-4.5": os.getenv("POLYSKILL_GLM_SERVED_NAME", "glm-4.5"),
+ }
+-_OSS_PROVIDERS = {"local", "oss", "openai-compatible", "sglang", "vllm", "openrouter"}
++_OSS_PROVIDERS = {"local", "oss", "openai-compatible", "openai_compatible", "sglang", "vllm", "openrouter"}
+ 
+ 
+ def _image_to_data_url(img) -> str:
+@@ -84,6 +85,19 @@ class FoundationModel:
+                  temperature: Optional[float] = None, n: Optional[int] = None,
+                  return_raw: bool = False, **kwargs) -> Union[str, tuple, Any]:
+         msgs = self._build_messages(messages=messages, prompt=prompt, images=images)
++        debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
++        debug_payload = None
++        if debug_dir:
++            debug_payload = {
++                "kind": "foundation_model_call",
++                "provider": self.provider,
++                "name": self.name,
++                "model": self._model_string(),
++                "messages": msgs,
++                "prompt": prompt,
++                "temperature": self.temperature if temperature is None else temperature,
++                "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
++            }
+         call = dict(model=self._model_string(), messages=msgs,
+                     temperature=self.temperature if temperature is None else temperature,
+                     max_tokens=self.max_tokens if max_tokens is None else max_tokens,
+@@ -93,11 +107,33 @@ class FoundationModel:
+             call["n"] = n
+         resp = litellm.completion(**call)
+         if return_raw:
++            if debug_dir and debug_payload is not None:
++                out_dir = Path(debug_dir).expanduser()
++                out_dir.mkdir(parents=True, exist_ok=True)
++                idx = len(list(out_dir.glob("fm_call_*.json"))) + 1
++                debug_payload["response"] = str(resp)
++                debug_payload["return_raw"] = True
++                (out_dir / f"fm_call_{idx:04d}.json").write_text(
++                    json.dumps(debug_payload, ensure_ascii=False, indent=2, default=str),
++                    encoding="utf-8",
++                )
+             return resp
++
+         texts = [c.message.content for c in resp.choices]
+-        if n and n > 1:
+-            return texts
+-        return texts[0]
++        result = texts if n and n > 1 else texts[0]
++
++        if debug_dir and debug_payload is not None:
++            out_dir = Path(debug_dir).expanduser()
++            out_dir.mkdir(parents=True, exist_ok=True)
++            idx = len(list(out_dir.glob("fm_call_*.json"))) + 1
++            debug_payload["response"] = result
++            debug_payload["return_raw"] = False
++            (out_dir / f"fm_call_{idx:04d}.json").write_text(
++                json.dumps(debug_payload, ensure_ascii=False, indent=2, default=str),
++                encoding="utf-8",
++            )
++
++        return result
+ 
+     # Back-compat helper used by inducers expecting a `.completion(...)` object.
+     def completion(self, **kwargs):
+diff --git a/polyskill/prompts/induction/polymorphic.py b/polyskill/prompts/induction/polymorphic.py
+index 2f2af54..6afc0af 100644
+--- a/polyskill/prompts/induction/polymorphic.py
++++ b/polyskill/prompts/induction/polymorphic.py
+@@ -74,6 +74,16 @@ BrowserGym primitives you may use inside concrete method bodies:
+   fill(bid, value)        # type `value` into the element with the given bid
+   keyboard_press(key)     # press a keyboard key, e.g. 'Enter'
+   select(bid, option)     # select an option in a dropdown
++  locate_element(role=None, name_contains=None, text_contains=None, index=0)
++                          # find the current bid of an element by role/label/text
++  locate_elements(role=None, name_contains=None, text_contains=None, limit=10)
++                          # find multiple current bids by role/label/text
++  fill_located(value, role="textbox", name_contains=None, text_contains=None, index=0)
++                          # locate a field semantically, then fill it
++  click_located(role="button", name_contains=None, text_contains=None, index=0)
++                          # locate an element semantically, then click it
++  select_option_located(option, role="combobox", name_contains=None, text_contains=None, index=0)
++                          # locate a select/combobox semantically, then select an option
+ 
+ Rules:
+ - Output exactly ONE python code block (```python ... ```).
+@@ -82,6 +92,9 @@ Rules:
+   subclass implementing that ONE new method using the primitives derived from the trajectory.
+ - Use clear, snake_case method names and typed parameters. Generalize literal values from the
+   trajectory into method parameters where it makes sense (e.g. a typed query string).
++- Prefer semantic relocation with `locate_element`, `fill_located`, or `click_located` over
++  hard-coded bids when the trajectory includes bid semantic comments. A hard-coded bid is only
++  acceptable when no semantic cue is available.
+ - Do NOT invent unrelated methods. Implement exactly the one skill demonstrated by the trajectory."""
+ 
+ 
+@@ -163,6 +176,10 @@ Task goal:
+ Successful trajectory actions (BrowserGym primitives, in order):
+ {actions_block}
+ 
++If an action line has a trailing bid-semantic comment, use it to replace fixed bids with
++semantic relocation. For example, if `fill('12', 'laptop')` says bid 12 is a textbox named
++"Search", prefer `fill_located(query, role="textbox", name_contains="Search")`.
++
+ {existing_block}
+ Produce exactly ONE ```python``` block with:
+ 1. `class {abstract_class}:` declaring the new method's signature + a one-line docstring
+diff --git a/tests/agents/test_hsm_agent.py b/tests/agents/test_hsm_agent.py
+index 9f74905..7d6b2de 100644
+--- a/tests/agents/test_hsm_agent.py
++++ b/tests/agents/test_hsm_agent.py
+@@ -86,3 +86,62 @@ def test_planner_runs_without_explicit_reset(monkeypatch):
+     assert info.get("subtask") is not None
+     assert "search box" in info["subtask"]
+     assert isinstance(action, str) and action
++
++
++def test_semantic_location_actions_are_available():
++    agent = hsm_agent.HsmV3ASIAgent(
++        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
++        action_file_path=None,
++    )
++
++    doc = agent.action_set.describe(with_long_description=True, with_examples=True)
++    assert "locate_element(" in doc
++    assert "locate_elements(" in doc
++    assert "fill_located(" in doc
++    assert "click_located(" in doc
++    assert "select_option_located(" in doc
++
++
++def test_semantic_location_helpers_are_in_executable_action_code():
++    agent = hsm_agent.HsmV3ASIAgent(
++        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
++        action_file_path=None,
++    )
++
++    code = agent.action_set.to_python_code("click_located(role='button', name_contains='Submit')")
++
++    assert "_BROWSERGYM_BID_ATTR =" in code
++    assert "def _normalize_role(" in code
++    assert "def _semantic_bid_candidates_from_dom(" in code
++    assert "def locate_element(" in code
++    assert "def click_located(" in code
++
++
++def test_executor_prompt_uses_guarded_skill_selection_rule(monkeypatch):
++    from polyskill.model import fm
++
++    prompts = []
++
++    def _capture(self, **kw):
++        prompts.append(kw.get("prompt", ""))
++        return "<action>noop()</action>"
++
++    monkeypatch.setattr(fm.FoundationModel, "generate", _capture)
++    agent = hsm_agent.HsmV3ASIAgent(
++        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
++        action_file_path=None,
++    )
++
++    obs = {
++        "goal": "enter text and submit",
++        "axtree_txt": "textbox 'Name' [3]\nbutton 'Submit' [4]",
++        "last_action_error": "",
++    }
++    agent.executor.act(subtask="enter text", obs=obs, goal=obs["goal"])
++
++    executor_prompt = prompts[-1]
++    assert "Learned skill actions are reusable shortcuts, not mandatory choices." in executor_prompt
++    assert "matches the current subtask" in executor_prompt
++    assert "signature arguments can be" in executor_prompt
++    assert "current page contains the" in executor_prompt
++    assert "Otherwise use primitive BrowserGym actions" in executor_prompt
+diff --git a/tests/e2e/test_pipeline_smoke.py b/tests/e2e/test_pipeline_smoke.py
+index 15ddf99..be8aa1d 100644
+--- a/tests/e2e/test_pipeline_smoke.py
++++ b/tests/e2e/test_pipeline_smoke.py
+@@ -122,6 +122,7 @@ def test_full_pipeline_stubbed(tmp_path, monkeypatch):
+ )
+ def test_miniwob_real(tmp_path):
+     import gymnasium as gym
++    import browsergym.miniwob  # Registers MiniWoB tasks with Gymnasium.
+ 
+     env_ids = [e for e in gym.envs.registry if "miniwob" in e]
+     assert env_ids, "no miniwob envs registered"
+diff --git a/tests/evaluation/test_eval_loop_mock.py b/tests/evaluation/test_eval_loop_mock.py
+index 2785647..8f5c3a6 100644
+--- a/tests/evaluation/test_eval_loop_mock.py
++++ b/tests/evaluation/test_eval_loop_mock.py
+@@ -23,12 +23,14 @@ class _DummyEnv:
+ 
+     def reset(self, **kw):
+         return ({"goal": "do the thing",
++                 "axtree_txt": "RootWebArea\n  [1] button 'OK'",
+                  "screenshot": __import__("numpy").zeros((2, 2, 3), "uint8"),
+                  "last_action_error": ""}, {})
+ 
+     def step(self, action):
+         self._n += 1
+         return ({"goal": "do the thing",
++                 "axtree_txt": "RootWebArea\n  [1] button 'OK'",
+                  "screenshot": __import__("numpy").zeros((2, 2, 3), "uint8"),
+                  "last_action_error": ""}, 1.0, True, False, {})
+ 
+@@ -46,3 +48,29 @@ def test_run_example_writes_clean_trajectory(tmp_path, monkeypatch):
+     assert r == 1.0
+     t = load_trajectory(str(tmp_path))
+     assert t.actions == ["click('1')"] and t.success is True
++    obs = t.steps[0]["obs"]
++    assert obs["axtree_txt"] == "RootWebArea\n  [1] button 'OK'"
++    assert obs["bid_semantics"]["1"]["role"] == "button"
++    assert obs["bid_semantics"]["1"]["name"] == "OK"
++    assert obs["action_bid_semantics"]["1"]["raw"] == "[1] button 'OK'"
++
++
++def test_bid_semantics_preserves_nearby_label_context():
++    axtree = """RootWebArea 'Login User Task', focused
++    [14] paragraph ''
++        [15] LabelText ''
++            StaticText 'Username'
++        [16] textbox ''
++    [17] paragraph ''
++        [18] LabelText ''
++            StaticText 'Password'
++        [19] textbox ''
++    [20] button 'Login'
++"""
++    bid_map = eval_loop._parse_bid_semantics(axtree)
++
++    assert bid_map["16"]["role"] == "textbox"
++    assert bid_map["16"]["text"] == "Username"
++    assert bid_map["19"]["role"] == "textbox"
++    assert bid_map["19"]["text"] == "Password"
++    assert bid_map["20"]["name"] == "Login"
+
+diff --git a/examples/configs/miniwob_polyskill_polymorphic.yaml b/examples/configs/miniwob_polyskill_polymorphic.yaml
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/examples/configs/miniwob_polyskill_polymorphic.yaml
+@@ -0,0 +1,38 @@
++run_name: miniwob_polyskill_polymorphic
++skill_induction:
++  enabled: true
++  judge_method: webjudge_general
++  judge_model:
++    provider: litellm
++    name: openai/deepseek-chat
++    temperature: 0.0
++    max_tokens: 2048
++  use_polymorphism: true
++  storage_path: /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_polymorphic_skills/
++  score_threshold: 3
++  use_reward_signal: true
++  domain: miniwob
++  site: miniwob
++runner:
++  threads: 1
++  output_dir: /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_polymorphic_run_round2
++  seed: 42
++  timeout_secs: 300
++model_configs:
++  deepseek:
++    provider: litellm
++    name: openai/deepseek-chat
++    temperature: 0.0
++    max_tokens: 512
++benchmarks:
++  miniwob-polymorphic:
++    dataset: miniwob
++    max_examples: 50
++    max_steps: 50
++    headless: true
++    reset_env: false
++agents:
++  default:
++    name: hsm_v3
++    model_config_name: deepseek
++    max_actions_per_step: 5
+
+diff --git a/polyskill/agents/agent/asi_utils/semantic_actions.py b/polyskill/agents/agent/asi_utils/semantic_actions.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/polyskill/agents/agent/asi_utils/semantic_actions.py
+@@ -0,0 +1,334 @@
++"""Semantic element-location actions for BrowserGym action programs.
++
++BrowserGym executes action code with a global Playwright ``page`` object. During
++observation extraction it marks actionable DOM nodes with the BrowserGym ``bid``
++attribute and configures Playwright's test-id lookup to use that same attribute.
++These helpers therefore resolve a semantic Playwright locator to the current
++BrowserGym ``bid`` attribute, then delegate to the standard BrowserGym actions.
++"""
++
++
++_BROWSERGYM_BID_ATTR = "bid"
++
++
++def locate_element(
++    role: str | None = None,
++    name_contains: str | None = None,
++    text_contains: str | None = None,
++    exact: bool = False,
++    index: int = 0,
++) -> str:
++    """Locate an element on the current page by semantic role, label, or text and return its current BrowserGym bid.
++
++    Examples:
++        locate_element(role="textbox", name_contains="search")
++        locate_element(role="button", name_contains="Submit")
++        locate_element(text_contains="Username")
++    """
++    import re
++
++    query = name_contains or text_contains or ""
++    role_norm = _normalize_role(role)
++
++    def _pattern(value: str):
++        return value if exact else re.compile(re.escape(value), re.IGNORECASE)
++
++    def _matches(value: str | None, needle: str) -> bool:
++        if not needle:
++            return True
++        if value is None:
++            return False
++        haystack = str(value)
++        if exact:
++            return haystack == needle
++        return needle.lower() in haystack.lower()
++
++    def _bid_from_locator(locator):
++        if locator.count() <= index:
++            return None
++        elem = locator.nth(index)
++        try:
++            elem.scroll_into_view_if_needed(timeout=500)
++        except Exception:
++            pass
++
++        try:
++            value = elem.get_attribute(_BROWSERGYM_BID_ATTR, timeout=500)
++        except Exception:
++            value = None
++        if value:
++            return str(value)
++
++        try:
++            value = elem.evaluate(
++                """el => {
++                    const direct = el.getAttribute('bid');
++                    if (direct) return direct;
++                    const child = el.querySelector('[bid]');
++                    if (child) {
++                        return child.getAttribute('bid');
++                    }
++                    const parent = el.closest('[bid]');
++                    if (parent) {
++                        return parent.getAttribute('bid');
++                    }
++                    return '';
++                }"""
++            )
++        except Exception:
++            value = None
++        return str(value) if value else None
++
++    dom_candidates = _semantic_bid_candidates_from_dom()
++    matches = []
++    for item in dom_candidates:
++        item_role = _normalize_role(item.get("role"))
++        role_ok = not role_norm or item_role == role_norm
++        fields = [
++            item.get("name"),
++            item.get("label"),
++            item.get("placeholder"),
++            item.get("text"),
++            item.get("value"),
++            item.get("aria_label"),
++            item.get("title"),
++            item.get("tag"),
++        ]
++        query_ok = not query or any(_matches(field, query) for field in fields)
++        if role_ok and query_ok:
++            score = 0
++            if role_norm and item_role == role_norm:
++                score += 20
++            if query:
++                for field in fields:
++                    if field and _matches(field, query):
++                        score += 10
++                        if exact and str(field) == query:
++                            score += 5
++                        break
++            matches.append((score, item))
++    if matches:
++        matches.sort(key=lambda pair: pair[0], reverse=True)
++        if len(matches) > index:
++            return str(matches[index][1]["bid"])
++
++    candidates = []
++    if role:
++        if query:
++            candidates.append(page.get_by_role(role_norm or role, name=_pattern(query)))
++        candidates.append(page.get_by_role(role_norm or role))
++    if query:
++        candidates.extend(
++            [
++                page.get_by_label(_pattern(query)),
++                page.get_by_placeholder(_pattern(query)),
++                page.get_by_text(_pattern(query)),
++            ]
++        )
++        if role and role.lower() in {"textbox", "input", "textarea"}:
++            lowered = query.lower()
++            xpath = (
++                "xpath=//*[contains(translate(normalize-space(.), "
++                "'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), "
++                f"{repr(lowered)})]/following::input[1]"
++            )
++            candidates.append(page.locator(xpath))
++
++    for locator in candidates:
++        bid = _bid_from_locator(locator)
++        if bid:
++            return bid
++
++    raise ValueError(
++        f"Could not locate element role={role!r}, name_contains={name_contains!r}, "
++        f"text_contains={text_contains!r}, index={index!r}"
++    )
++
++
++def locate_elements(
++    role: str | None = None,
++    name_contains: str | None = None,
++    text_contains: str | None = None,
++    limit: int = 10,
++) -> list[str]:
++    """Locate matching elements semantically and return their current BrowserGym bids.
++
++    Examples:
++        locate_elements(role="checkbox")
++        locate_elements(role="button", name_contains="Add")
++    """
++    bids = []
++    for i in range(limit):
++        try:
++            bids.append(
++                locate_element(
++                    role=role,
++                    name_contains=name_contains,
++                    text_contains=text_contains,
++                    index=i,
++                )
++            )
++        except Exception:
++            break
++    return bids
++
++
++def fill_located(
++    value: str,
++    role: str | None = "textbox",
++    name_contains: str | None = None,
++    text_contains: str | None = None,
++    index: int = 0,
++):
++    """Locate a form field semantically and fill it with a value.
++
++    Examples:
++        fill_located("laptop", role="textbox", name_contains="search")
++        fill_located("alice", role="textbox", name_contains="username")
++    """
++    bid = locate_element(
++        role=role,
++        name_contains=name_contains,
++        text_contains=text_contains,
++        index=index,
++    )
++    fill(bid, value)
++
++
++def click_located(
++    role: str | None = "button",
++    name_contains: str | None = None,
++    text_contains: str | None = None,
++    index: int = 0,
++):
++    """Locate an element semantically and click it.
++
++    Examples:
++        click_located(role="button", name_contains="Submit")
++        click_located(text_contains="OK")
++    """
++    bid = locate_element(
++        role=role,
++        name_contains=name_contains,
++        text_contains=text_contains,
++        index=index,
++    )
++    click(bid)
++
++
++def select_option_located(
++    option: str,
++    role: str | None = "combobox",
++    name_contains: str | None = None,
++    text_contains: str | None = None,
++    index: int = 0,
++):
++    """Locate a select/combobox semantically and select an option.
++
++    Examples:
++        select_option_located("Croatia", role="combobox")
++        select_option_located("Large", role="combobox", name_contains="size")
++    """
++    bid = locate_element(
++        role=role,
++        name_contains=name_contains,
++        text_contains=text_contains,
++        index=index,
++    )
++    select_option(bid, option)
++
++
++def _normalize_role(role: str | None) -> str | None:
++    if role is None:
++        return None
++    role = str(role).strip().lower()
++    aliases = {
++        "input": "textbox",
++        "text": "textbox",
++        "text-input": "textbox",
++        "textarea": "textbox",
++        "select": "combobox",
++        "dropdown": "combobox",
++        "option-list": "combobox",
++        "submit": "button",
++    }
++    return aliases.get(role, role)
++
++
++def _semantic_bid_candidates_from_dom() -> list[dict]:
++    """Return semantic metadata for elements carrying BrowserGym bid attributes."""
++    try:
++        return page.locator("[bid]").evaluate_all(
++            """els => {
++                function bidOf(el) {
++                    return el.getAttribute('bid') || '';
++                }
++                function textOf(el) {
++                    return (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
++                }
++                function labelFor(el) {
++                    const id = el.getAttribute('id');
++                    const aria = el.getAttribute('aria-labelledby');
++                    if (aria) {
++                        const text = aria.split(/\\s+/).map(x => {
++                            const node = document.getElementById(x);
++                            return node ? textOf(node) : '';
++                        }).filter(Boolean).join(' ');
++                        if (text) return text;
++                    }
++                    if (id) {
++                        const labels = Array.from(document.querySelectorAll(`label[for="${CSS.escape(id)}"]`));
++                        const text = labels.map(textOf).filter(Boolean).join(' ');
++                        if (text) return text;
++                    }
++                    const wrapping = el.closest('label');
++                    if (wrapping) {
++                        const text = textOf(wrapping);
++                        if (text) return text;
++                    }
++                    const parent = el.parentElement;
++                    if (parent) {
++                        const before = [];
++                        for (const child of Array.from(parent.childNodes)) {
++                            if (child === el) break;
++                            const text = (child.innerText || child.textContent || '').trim().replace(/\\s+/g, ' ');
++                            if (text) before.push(text);
++                        }
++                        if (before.length) return before.join(' ');
++                    }
++                    return '';
++                }
++                function roleOf(el) {
++                    const explicit = el.getAttribute('role');
++                    if (explicit) return explicit;
++                    const tag = el.tagName.toLowerCase();
++                    const type = (el.getAttribute('type') || '').toLowerCase();
++                    if (tag === 'textarea') return 'textbox';
++                    if (tag === 'select') return 'combobox';
++                    if (tag === 'button') return 'button';
++                    if (tag === 'a' && el.getAttribute('href')) return 'link';
++                    if (tag === 'input') {
++                        if (['button', 'submit', 'reset'].includes(type)) return 'button';
++                        if (type === 'checkbox') return 'checkbox';
++                        if (type === 'radio') return 'radio';
++                        return 'textbox';
++                    }
++                    return tag;
++                }
++                return els.map(el => ({
++                    bid: bidOf(el),
++                    role: roleOf(el),
++                    tag: el.tagName.toLowerCase(),
++                    type: (el.getAttribute('type') || '').toLowerCase(),
++                    name: el.getAttribute('aria-label') || el.getAttribute('name') || '',
++                    aria_label: el.getAttribute('aria-label') || '',
++                    title: el.getAttribute('title') || '',
++                    label: labelFor(el),
++                    placeholder: el.getAttribute('placeholder') || '',
++                    value: el.getAttribute('value') || el.value || '',
++                    text: textOf(el),
++                })).filter(x => x.bid);
++            }"""
++        )
++    except Exception:
++        return []
+
+diff --git a/polyskill/core/polymorphic_action_exporter.py b/polyskill/core/polymorphic_action_exporter.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/polyskill/core/polymorphic_action_exporter.py
+@@ -0,0 +1,162 @@
++"""Export persisted polymorphic skills as BrowserGym custom actions."""
++
++from __future__ import annotations
++
++import ast
++import json
++from pathlib import Path
++
++
++DENYLISTED_ACTIONS = {
++    # Fixed-BID/no-argument click/focus/select helpers from trajectories.
++    # They overfit one DOM and pollute later eval.
++    "click_ok_button",
++    "click_submit",
++    "close_dialog",
++    "click_dialog_ok",
++    "focus_textbox",
++    "focus_first_input",
++    "select_and_submit",
++    "select_option",
++}
++
++
++def existing_action_names() -> set[str]:
++    """Return action names already provided by PolySkill/BrowserGym."""
++    try:
++        from polyskill.agents.agent.asi_utils.utils import initialize_custom_action_set
++
++        action_set = initialize_custom_action_set(None)
++        return set(action_set.action_set.keys())
++    except Exception:
++        return set()
++
++
++def parse_method_source(source: str) -> tuple[str, ast.FunctionDef] | None:
++    """Extract the first method from a generated concrete class source."""
++    tree = ast.parse(source)
++
++    for node in tree.body:
++        if isinstance(node, ast.ClassDef):
++            for item in node.body:
++                if isinstance(item, ast.FunctionDef):
++                    return node.name, item
++
++    return None
++
++
++def method_to_function_source(method: ast.FunctionDef, description: str, example_value: str) -> str:
++    """Convert a class method into a top-level BrowserGym custom action."""
++    method = ast.fix_missing_locations(method)
++
++    if method.args.args and method.args.args[0].arg == "self":
++        method.args.args = method.args.args[1:]
++
++    args = [arg.arg for arg in method.args.args]
++    example_args = [repr(example_value) for _ in args]
++
++    doc = f'''{description}
++
++    Examples:
++        {method.name}({", ".join(example_args)})
++'''
++    method.body.insert(0, ast.Expr(value=ast.Constant(value=doc.strip())))
++
++    return ast.unparse(method)
++
++
++def is_fixed_bid_no_arg_action(method: ast.FunctionDef) -> bool:
++    args = [arg.arg for arg in method.args.args]
++    if args and args[0] == "self":
++        args = args[1:]
++    if args:
++        return False
++
++    calls = [
++        node
++        for node in ast.walk(method)
++        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
++    ]
++    fixed_targets = {"click", "focus"}
++    for call in calls:
++        if call.func.id in fixed_targets and call.args:
++            first = call.args[0]
++            if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value.isdigit():
++                return True
++    return False
++
++
++def export_actions(storage: Path) -> Path:
++    """Export persisted polymorphic skills under *storage* to an action file."""
++    skills_path = storage / "polymorphic_skills.json"
++    output_path = storage / "induced_polymorphic_actions.py"
++
++    data = json.loads(skills_path.read_text())
++    builtins = existing_action_names()
++
++    exported = []
++    skipped = []
++
++    for skill in data.get("skills", []):
++        name = skill.get("name")
++        description = skill.get("description", "")
++        examples = skill.get("task_examples", [])
++        example_value = "example"
++
++        if examples:
++            text = examples[0]
++            if '"' in text:
++                parts = text.split('"')
++                if len(parts) >= 3:
++                    example_value = parts[1]
++            else:
++                words = text.split()
++                if len(words) >= 2:
++                    example_value = words[1].strip(".,:")
++
++        if name in builtins:
++            skipped.append({"name": name, "reason": "duplicates built-in action"})
++            continue
++        if name in DENYLISTED_ACTIONS:
++            skipped.append({"name": name, "reason": "denylisted fixed-BID or low-quality action"})
++            continue
++
++        content_file = skill.get("content_file")
++        if not content_file:
++            skipped.append({"name": name, "reason": "missing content_file"})
++            continue
++
++        source = Path(content_file).read_text()
++        parsed = parse_method_source(source)
++        if not parsed:
++            skipped.append({"name": name, "reason": "could not parse concrete method"})
++            continue
++
++        _, method = parsed
++        if method.name in builtins:
++            skipped.append({"name": method.name, "reason": "duplicates built-in action"})
++            continue
++        if method.name in DENYLISTED_ACTIONS:
++            skipped.append({"name": method.name, "reason": "denylisted fixed-BID or low-quality action"})
++            continue
++        if is_fixed_bid_no_arg_action(method):
++            skipped.append({"name": method.name, "reason": "no-arg fixed-BID click/focus action"})
++            continue
++
++        exported.append(method_to_function_source(method, description, example_value))
++
++    header = [
++        "# Auto-generated from polymorphic_skills.json",
++        "# This file exposes non-duplicate polymorphic skills as PolySkill custom actions.",
++        f"# Exported actions: {len(exported)}",
++        f"# Skipped actions: {len(skipped)}",
++    ]
++
++    if skipped:
++        header.append("#")
++        for item in skipped:
++            header.append(f"# Skipped {item['name']}: {item['reason']}")
++
++    output_path.write_text("\n".join(header) + "\n\n" + "\n\n".join(exported) + "\n")
++
++    return output_path
+
+diff --git a/scripts/local/export_polymorphic_actions.py b/scripts/local/export_polymorphic_actions.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/export_polymorphic_actions.py
+@@ -0,0 +1,17 @@
++import argparse
++from pathlib import Path
++
++from polyskill.core.polymorphic_action_exporter import export_actions
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--storage", required=True)
++    args = parser.parse_args()
++
++    output_path = export_actions(Path(args.storage))
++    print(output_path)
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/reinduce_focused_skills.py b/scripts/local/reinduce_focused_skills.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/reinduce_focused_skills.py
+@@ -0,0 +1,88 @@
++import argparse
++import json
++from pathlib import Path
++
++from polyskill.core.online_hook import (
++    get_current_skills,
++    get_skill_inducer,
++    load_trajectory_data,
++    _induce_polymorphic_skill,
++    _persist_polymorphic_skill,
++)
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--summary", required=True)
++    parser.add_argument("--skills", required=True)
++    parser.add_argument("--model", default="openai/deepseek-chat")
++    args = parser.parse_args()
++
++    summary_path = Path(args.summary)
++    skills_dir = Path(args.skills)
++    skills_dir.mkdir(parents=True, exist_ok=True)
++
++    summary = json.loads(summary_path.read_text())
++
++    skill_config = {
++        "enabled": True,
++        "judge_method": "reward_direct",
++        "judge_model": {
++            "provider": "litellm",
++            "name": args.model,
++            "temperature": 0.0,
++            "max_tokens": 2048,
++        },
++        "use_polymorphism": True,
++        "storage_path": str(skills_dir),
++        "score_threshold": 3,
++        "use_reward_signal": True,
++        "domain": "miniwob",
++        "site": "miniwob",
++    }
++
++    inducer = get_skill_inducer(
++        storage_path=str(skills_dir),
++        min_actions=2,
++        max_actions=8,
++        use_polymorphism=True,
++        judge_model=skill_config["judge_model"],
++    )
++
++    saved = 0
++
++    for item in summary["items"]:
++        if not item["success"]:
++            continue
++
++        task_dir = Path(item["task_dir"])
++        if not list(task_dir.glob("step_*.pkl.gz")):
++            print("skip no trajectory:", item["env_id"])
++            continue
++
++        print("=" * 80)
++        print("re-inducing:", item["env_id"])
++        print("goal:", item["goal"])
++
++        trajectory_data = load_trajectory_data(str(task_dir))
++        skill = _induce_polymorphic_skill(
++            inducer,
++            trajectory_data,
++            item["goal"],
++            skill_config,
++        )
++
++        if skill is not None:
++            _persist_polymorphic_skill(str(skills_dir), skill, item["goal"])
++            print("saved:", skill.name)
++            saved += 1
++        else:
++            print("no skill")
++
++    print("=" * 80)
++    print("saved skills:", saved)
++    print("current persisted skills:", len(get_current_skills(str(skills_dir))))
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/run_miniwob_deepseek_debug.py b/scripts/local/run_miniwob_deepseek_debug.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_deepseek_debug.py
+@@ -0,0 +1,68 @@
++"""
++Run one real MiniWoB episode through PolySkill-dev with a DeepSeek
++OpenAI-compatible API.
++
++What this script does:
++1. Registers BrowserGym MiniWoB environments.
++2. Runs PolySkill eval_loop.run_example on one MiniWoB task.
++3. Uses provider="openai-compatible" and model name "deepseek-chat".
++4. Saves trajectory files into a stable results directory.
++5. Relies on POLYSKILL_DEBUG_LOG_DIR to save prompts, raw model responses,
++   parsed actions, and executor fallback reasons.
++"""
++
++from pathlib import Path
++
++from polyskill.evaluation import eval_loop
++from polyskill.evaluation.eval_config import AgentConfig, BenchmarkConfig
++from polyskill.trajectory import load_trajectory
++
++import browsergym.miniwob  # Registers MiniWoB tasks with Gymnasium.
++
++
++def main():
++    out_dir = Path.home() / "PolySkill-WebArena-Shopping/results/miniwob_deepseek_debug"
++    out_dir.mkdir(parents=True, exist_ok=True)
++
++    env_id = "browsergym/miniwob.ascending-numbers"
++
++    agent_config = AgentConfig(
++        name="hsm_v3",
++        model={
++            "provider": "openai-compatible",
++            "name": "deepseek-chat",
++            "temperature": 0.0,
++            "max_tokens": 256,
++        },
++    )
++
++    benchmark_config = BenchmarkConfig(
++        dataset="miniwob",
++        max_steps=10,
++        headless=True,
++    )
++
++    reward = eval_loop.run_example(
++        env_id,
++        None,
++        agent_config,
++        benchmark_config,
++        debug_dirs=[str(out_dir)],
++        timeout=180,
++    )
++
++    traj = load_trajectory(str(out_dir))
++
++    print("env_id:", env_id)
++    print("output_dir:", out_dir)
++    print("reward:", reward)
++    print("goal:", traj.goal)
++    print("success:", traj.success)
++    print("steps:", len(traj.steps))
++    print("actions:")
++    for i, action in enumerate(traj.actions):
++        print(f"{i}. {action}")
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/run_miniwob_focused_polyskill.py b/scripts/local/run_miniwob_focused_polyskill.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_focused_polyskill.py
+@@ -0,0 +1,306 @@
++import argparse
++import ast
++import json
++import os
++from pathlib import Path
++
++import browsergym.miniwob  # noqa: F401
++from polyskill.evaluation.eval_config import AgentConfig, BenchmarkConfig, ModelConfig
++from polyskill.evaluation.eval_loop import run_example
++from polyskill.core.online_hook import get_current_skills, get_skill_inducer
++from polyskill.core.polymorphic_action_exporter import export_actions
++
++
++def load_env_ids(path: Path) -> list[str]:
++    return [
++        line.strip()
++        for line in path.read_text().splitlines()
++        if line.strip() and not line.strip().startswith("#")
++    ]
++
++
++def build_agent_config(
++    model: str,
++    provider: str,
++    base_url: str | None,
++    action_file: str | None,
++    *,
++    enable_skill_induction: bool,
++    skill_storage_path: str,
++) -> AgentConfig:
++    model_cfg = ModelConfig(
++        provider=provider,
++        name=model,
++        temperature=0.0,
++        max_tokens=512,
++    )
++
++    cfg = AgentConfig(
++        name="hsm_v3",
++        model=model_cfg,
++        action_file_path=action_file,
++        enable_skill_induction=enable_skill_induction,
++        skill_storage_path=skill_storage_path,
++    )
++
++    return cfg
++
++
++def find_summary(task_dir: Path) -> dict:
++    summary_path = task_dir / "summary_info.json"
++    if not summary_path.exists():
++        return {}
++    return json.loads(summary_path.read_text())
++
++
++def find_trajectory(task_dir: Path) -> str | None:
++    candidates = sorted(task_dir.glob("step_*.pkl.gz"))
++    if candidates:
++        return str(task_dir)
++    return None
++
++
++def refresh_action_file(skills_dir: Path, explicit_action_file: str | None) -> str | None:
++    """Return the action file that should be loaded for the next task."""
++    if explicit_action_file:
++        return explicit_action_file
++    candidate = skills_dir / "induced_polymorphic_actions.py"
++    if candidate.exists():
++        return str(candidate)
++    return None
++
++
++def exported_action_names(action_file: str | None) -> set[str]:
++    """Return custom action names defined by an action file."""
++    if not action_file or not Path(action_file).exists():
++        return set()
++    try:
++        from polyskill.agents.agent.asi_utils.utils import load_actions_from_file
++
++        return {fn.__name__ for fn in load_actions_from_file(action_file)}
++    except Exception:
++        return set()
++
++
++def action_call_names(task_dir: Path) -> list[str]:
++    """Extract top-level action call names from a saved trajectory."""
++    try:
++        from polyskill.trajectory import load_trajectory
++    except Exception:
++        return []
++
++    names = []
++    try:
++        trajectory = load_trajectory(str(task_dir))
++    except Exception:
++        return names
++
++    for action in getattr(trajectory, "actions", []) or []:
++        try:
++            tree = ast.parse(action)
++        except SyntaxError:
++            continue
++        for node in ast.walk(tree):
++            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
++                names.append(node.func.id)
++    return names
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--env-list", required=True)
++    parser.add_argument("--out", required=True)
++    parser.add_argument("--skills", required=True)
++    parser.add_argument("--mode", choices=["online", "eval"], default=None)
++    parser.add_argument("--round", choices=["round1", "round2"], default=None)
++    parser.add_argument("--provider", default="openai-compatible")
++    parser.add_argument("--model", default="deepseek-chat")
++    parser.add_argument("--base-url", default=os.environ.get("POLYSKILL_OSS_API_BASE"))
++    parser.add_argument("--max-steps", type=int, default=50)
++    parser.add_argument("--action-file", default=None)
++    args = parser.parse_args()
++
++    if args.base_url:
++        os.environ["POLYSKILL_OSS_API_BASE"] = args.base_url
++
++    if args.mode is None:
++        if args.round == "round2":
++            args.mode = "eval"
++        else:
++            args.mode = "online"
++    if args.round is None:
++        args.round = "round1" if args.mode == "online" else "round2"
++
++    env_ids = load_env_ids(Path(args.env_list))
++    out_dir = Path(args.out)
++    out_dir.mkdir(parents=True, exist_ok=True)
++
++    skills_dir = Path(args.skills)
++    skills_dir.mkdir(parents=True, exist_ok=True)
++
++    explicit_action_file = args.action_file
++    args.action_file = refresh_action_file(skills_dir, explicit_action_file)
++
++    skill_config = {
++        "enabled": args.mode == "online",
++        "judge_method": "reward",
++        "judge_model": {
++            "provider": args.provider,
++            "name": args.model,
++            "temperature": 0.0,
++            "max_tokens": 2048,
++        },
++        "use_polymorphism": True,
++        "storage_path": str(skills_dir),
++        "score_threshold": 3,
++        "use_reward_signal": True,
++        "domain": "miniwob",
++        "site": "miniwob",
++    }
++
++    agent_config = build_agent_config(
++        args.model,
++        args.provider,
++        args.base_url,
++        args.action_file,
++        enable_skill_induction=args.mode == "online",
++        skill_storage_path=str(skills_dir),
++    )
++    agent_config.skill_induction_config = skill_config
++
++    benchmark_config = BenchmarkConfig(
++        dataset="miniwob",
++        max_steps=args.max_steps,
++        headless=True,
++        reset_env=False,
++    )
++
++    items = []
++    success_count = 0
++    induced_count = 0
++
++    print(f"mode: {args.mode}")
++    print(f"round_compat: {args.round}")
++    print(f"provider: {args.provider}")
++    print(f"model: {args.model}")
++    print(f"envs: {len(env_ids)}")
++    print(f"out: {out_dir}")
++    print(f"skills: {skills_dir}")
++    print(f"action_file: {args.action_file}")
++    print(f"skills_before: {len(get_current_skills(str(skills_dir)))}")
++
++    for index, env_id in enumerate(env_ids):
++        task_dir = out_dir / f"{index:03d}_{env_id.replace('/', '_').replace('.', '_')}"
++        task_dir.mkdir(parents=True, exist_ok=True)
++
++        args.action_file = refresh_action_file(skills_dir, explicit_action_file)
++        agent_config.action_file_path = args.action_file
++        action_file_before = args.action_file
++
++        current_skills = get_current_skills(str(skills_dir))
++        agent_config.skill_induction_config["current_skills"] = current_skills
++
++        print("=" * 80)
++        print(f"[{index+1}/{len(env_ids)}] {env_id}")
++        print(f"skills_available_before: {len(current_skills)}")
++        print(f"action_file_before: {action_file_before}")
++
++        reward = 0.0
++        error = None
++
++        try:
++            reward = run_example(
++                env_id,
++                None,
++                agent_config,
++                benchmark_config,
++                [str(task_dir)],
++            )
++        except Exception as exc:
++            error = repr(exc)
++            print("error:", error)
++
++        summary = find_summary(task_dir)
++        goal = summary.get("goal", env_id)
++        success = bool(reward and reward > 0)
++        if success:
++            success_count += 1
++
++        skill_name = None
++        trajectory_path = find_trajectory(task_dir)
++        action_names_before = exported_action_names(action_file_before)
++        used_skill_actions = sorted(set(action_call_names(task_dir)) & action_names_before)
++
++        if args.mode == "online" and trajectory_path and success:
++            # MiniWoB has a reliable environment reward, so for this focused
++            # experiment we skip screenshot-based WebJudge and induce directly
++            # from successful trajectories.
++            try:
++                from polyskill.core.online_hook import (
++                    load_trajectory_data,
++                    _induce_polymorphic_skill,
++                    _persist_polymorphic_skill,
++                )
++
++                trajectory_data = load_trajectory_data(trajectory_path)
++                inducer = get_skill_inducer(
++                    storage_path=str(skills_dir),
++                    min_actions=skill_config.get("min_actions", 2),
++                    max_actions=skill_config.get("max_actions", 8),
++                    use_polymorphism=True,
++                    judge_model=skill_config["judge_model"],
++                )
++                skill = _induce_polymorphic_skill(inducer, trajectory_data, goal, skill_config)
++                if skill is not None:
++                    _persist_polymorphic_skill(str(skills_dir), skill, goal)
++                    exported_path = export_actions(skills_dir)
++                    args.action_file = str(exported_path)
++                    agent_config.action_file_path = args.action_file
++                    skill_name = getattr(skill, "name", None)
++                    induced_count += 1
++                    print(f"skill_exported_to: {exported_path}")
++            except Exception as exc:
++                print("skill induction error:", repr(exc))
++
++        item = {
++            "index": index,
++            "env_id": env_id,
++            "goal": goal,
++            "reward": float(reward or 0.0),
++            "success": success,
++            "skills_available_before": len(current_skills),
++            "action_file_before": action_file_before,
++            "action_file_after": args.action_file,
++            "used_skill_actions": used_skill_actions,
++            "skill_induced": skill_name,
++            "task_dir": str(task_dir),
++            "error": error,
++        }
++        items.append(item)
++
++        summary_out = {
++            "mode": args.mode,
++            "round": args.round,
++            "total": len(env_ids),
++            "completed": len(items),
++            "success": success_count,
++            "failed": len(items) - success_count,
++            "success_rate_so_far": success_count / len(items),
++            "skills_induced": induced_count,
++            "skills_now": len(get_current_skills(str(skills_dir))),
++            "items": items,
++        }
++        (out_dir / "summary.json").write_text(json.dumps(summary_out, ensure_ascii=False, indent=2))
++
++        print("success:", success)
++        print("reward:", reward)
++        print("skill_induced:", skill_name)
++        print("skills_now:", summary_out["skills_now"])
++
++    print("=" * 80)
++    print("DONE")
++    print(json.dumps(summary_out, ensure_ascii=False, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/run_miniwob_overnight_supervisor.py b/scripts/local/run_miniwob_overnight_supervisor.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_overnight_supervisor.py
+@@ -0,0 +1,268 @@
++#!/usr/bin/env python3
++"""Run MiniWoB online stages task-by-task with timeout/resume.
++
++This supervisor is intended for unattended overnight runs. It keeps one shared
++polymorphic skill directory, runs each MiniWoB task through the focused online
++runner, and treats timeout/crash as a failed task before continuing.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import signal
++import subprocess
++import sys
++import time
++from pathlib import Path
++from typing import Any
++
++
++ROOT = Path("/home/hjy/PolySkill-WebArena-Shopping")
++REPO = ROOT / "code" / "PolySkill-dev"
++MINIWOB_HTML = ROOT / "code" / "miniwob-plusplus" / "miniwob" / "html"
++PYTHON = Path("/home/hjy/miniconda3/envs/polyskill-dev/bin/python")
++
++
++STAGES = {
++    "stage_a_tail": ROOT / "results" / "miniwob_stage_a_tail_envs.txt",
++    "stage_b": ROOT / "configs" / "miniwob_stage_b_online_envs.txt",
++    "stage_c": ROOT / "configs" / "miniwob_stage_c_online_envs.txt",
++    "stage_d": ROOT / "configs" / "miniwob_stage_d_online_envs.txt",
++}
++
++
++def load_envs(path: Path) -> list[str]:
++    return [
++        line.strip()
++        for line in path.read_text().splitlines()
++        if line.strip() and not line.strip().startswith("#")
++    ]
++
++
++def write_env_file(path: Path, env_id: str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(env_id + "\n", encoding="utf-8")
++
++
++def read_json(path: Path, default: Any) -> Any:
++    if not path.exists():
++        return default
++    try:
++        return json.loads(path.read_text(encoding="utf-8"))
++    except Exception:
++        return default
++
++
++def write_json(path: Path, payload: Any) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
++
++
++def ensure_stage_a_tail() -> None:
++    """Create a one-task tail file when the interrupted Stage A needs finishing."""
++    full = load_envs(ROOT / "configs" / "miniwob_stage_a_online_envs.txt")
++    summary_path = ROOT / "results" / "miniwob_stage_a_rerun_prompt_rule_online_deepseek_pro" / "summary.json"
++    summary = read_json(summary_path, {})
++    completed = int(summary.get("completed") or 0)
++    remaining = full[completed:]
++    tail = STAGES["stage_a_tail"]
++    if remaining:
++        tail.write_text("\n".join(remaining) + "\n", encoding="utf-8")
++    else:
++        tail.write_text("", encoding="utf-8")
++
++
++def start_server(port: int) -> subprocess.Popen:
++    proc = subprocess.Popen(
++        [str(PYTHON), "-m", "http.server", str(port), "--bind", "127.0.0.1"],
++        cwd=str(MINIWOB_HTML),
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++        start_new_session=True,
++    )
++    time.sleep(1)
++    return proc
++
++
++def stop_process(proc: subprocess.Popen | None) -> None:
++    if proc is None or proc.poll() is not None:
++        return
++    try:
++        os.killpg(proc.pid, signal.SIGTERM)
++        proc.wait(timeout=10)
++    except Exception:
++        try:
++            os.killpg(proc.pid, signal.SIGKILL)
++        except Exception:
++            pass
++
++
++def summarize_single_run(summary_path: Path, env_id: str, stage: str, index: int, elapsed: float, timeout: bool, returncode: int | None) -> dict[str, Any]:
++    summary = read_json(summary_path, {})
++    items = summary.get("items") or []
++    if items:
++        item = dict(items[-1])
++    else:
++        item = {
++            "index": index,
++            "env_id": env_id,
++            "reward": 0.0,
++            "success": False,
++            "skills_available_before": None,
++            "action_file_before": None,
++            "action_file_after": None,
++            "used_skill_actions": [],
++            "skill_induced": None,
++            "task_dir": None,
++            "error": "timeout" if timeout else f"runner_returncode={returncode}",
++        }
++    item["stage"] = stage
++    item["stage_index"] = index
++    item["elapsed_seconds"] = elapsed
++    item["timeout"] = timeout
++    item["runner_returncode"] = returncode
++    return item
++
++
++def run_task(
++    *,
++    env_id: str,
++    stage: str,
++    index: int,
++    out_root: Path,
++    debug_root: Path,
++    skills_dir: Path,
++    model: str,
++    provider: str,
++    port: int,
++    max_steps: int,
++    timeout_s: int,
++) -> dict[str, Any]:
++    task_env_file = out_root / "_env_files" / f"{stage}_{index:03d}.txt"
++    write_env_file(task_env_file, env_id)
++    task_out = out_root / stage / f"{index:03d}_{env_id.replace('/', '_').replace('.', '_')}"
++    task_debug = debug_root / stage / f"{index:03d}_{env_id.replace('/', '_').replace('.', '_')}"
++    task_out.mkdir(parents=True, exist_ok=True)
++    task_debug.mkdir(parents=True, exist_ok=True)
++
++    env = os.environ.copy()
++    env["MINIWOB_URL"] = f"http://127.0.0.1:{port}/miniwob/"
++    env["POLYSKILL_OSS_API_BASE"] = env.get("POLYSKILL_OSS_API_BASE") or env.get("OPENAI_BASE_URL", "")
++    env["POLYSKILL_OSS_API_KEY"] = env.get("POLYSKILL_OSS_API_KEY") or env.get("OPENAI_API_KEY", "")
++    env["POLYSKILL_DEBUG_LOG_DIR"] = str(task_debug)
++
++    cmd = [
++        str(PYTHON),
++        "scripts/local/run_miniwob_focused_polyskill.py",
++        "--mode",
++        "online",
++        "--env-list",
++        str(task_env_file),
++        "--out",
++        str(task_out),
++        "--skills",
++        str(skills_dir),
++        "--provider",
++        provider,
++        "--model",
++        model,
++        "--max-steps",
++        str(max_steps),
++    ]
++
++    start = time.time()
++    timeout = False
++    proc = subprocess.Popen(
++        cmd,
++        cwd=str(REPO),
++        env=env,
++        stdout=(task_out / "runner.stdout.log").open("w", encoding="utf-8"),
++        stderr=subprocess.STDOUT,
++        start_new_session=True,
++    )
++    try:
++        returncode = proc.wait(timeout=timeout_s)
++    except subprocess.TimeoutExpired:
++        timeout = True
++        try:
++            os.killpg(proc.pid, signal.SIGTERM)
++            proc.wait(timeout=20)
++        except Exception:
++            os.killpg(proc.pid, signal.SIGKILL)
++            proc.wait()
++        returncode = proc.returncode
++
++    elapsed = time.time() - start
++    return summarize_single_run(task_out / "summary.json", env_id, stage, index, elapsed, timeout, returncode)
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--skills", default=str(ROOT / "results" / "miniwob_stage_a_rerun_prompt_rule_skills_deepseek_pro"))
++    parser.add_argument("--out", default=str(ROOT / "results" / "miniwob_overnight_online_deepseek_pro"))
++    parser.add_argument("--debug", default=str(ROOT / "results" / "miniwob_overnight_debug_deepseek_pro"))
++    parser.add_argument("--report", default=str(ROOT / "results" / "miniwob_overnight_report_deepseek_pro.json"))
++    parser.add_argument("--model", default="deepseek-v4-pro")
++    parser.add_argument("--provider", default="openai-compatible")
++    parser.add_argument("--port", type=int, default=8081)
++    parser.add_argument("--max-steps", type=int, default=30)
++    parser.add_argument("--task-timeout-seconds", type=int, default=int(os.environ.get("MINIWOB_TASK_TIMEOUT_SECONDS", "1200")))
++    args = parser.parse_args()
++
++    ensure_stage_a_tail()
++    out_root = Path(args.out)
++    debug_root = Path(args.debug)
++    skills_dir = Path(args.skills)
++    report_path = Path(args.report)
++    out_root.mkdir(parents=True, exist_ok=True)
++    debug_root.mkdir(parents=True, exist_ok=True)
++
++    report = read_json(report_path, {"items": []})
++    seen = {(item.get("stage"), item.get("stage_index"), item.get("env_id")) for item in report.get("items", [])}
++
++    server = start_server(args.port)
++    try:
++        for stage, env_path in STAGES.items():
++            envs = load_envs(env_path) if env_path.exists() else []
++            for index, env_id in enumerate(envs):
++                key = (stage, index, env_id)
++                if key in seen:
++                    continue
++                item = run_task(
++                    env_id=env_id,
++                    stage=stage,
++                    index=index,
++                    out_root=out_root,
++                    debug_root=debug_root,
++                    skills_dir=skills_dir,
++                    model=args.model,
++                    provider=args.provider,
++                    port=args.port,
++                    max_steps=args.max_steps,
++                    timeout_s=args.task_timeout_seconds,
++                )
++                report.setdefault("items", []).append(item)
++                seen.add(key)
++                successes = sum(1 for x in report["items"] if x.get("success"))
++                report.update(
++                    {
++                        "total_recorded": len(report["items"]),
++                        "success": successes,
++                        "failed": len(report["items"]) - successes,
++                        "skill_reuse_tasks": sum(1 for x in report["items"] if x.get("used_skill_actions")),
++                        "used_skill_actions": sorted({a for x in report["items"] for a in x.get("used_skill_actions", [])}),
++                        "skills_dir": str(skills_dir),
++                        "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
++                    }
++                )
++                write_json(report_path, report)
++    finally:
++        stop_process(server)
++
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+
+diff --git a/scripts/local/run_miniwob_polyskill_all.py b/scripts/local/run_miniwob_polyskill_all.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_polyskill_all.py
+@@ -0,0 +1,217 @@
++"""
++Run all registered MiniWoB tasks with PolySkill's own skill-induction agent.
++
++这段脚本做什么：
++1. 使用 browsergym.miniwob 注册全部 MiniWoB benchmark；
++2. 使用 PolySkill dev 分支里的 hsm_v3_with_polyskill agent；
++3. 复用已有 skill_storage_path，不删除之前学到的 skill；
++4. 每个任务执行后保存 trajectory；
++5. 如果任务成功，用 PolySkill SimpleSkillInducer 从轨迹中总结 skill；
++6. 最后保存 full summary，方便后面写报告和失败案例分析。
++"""
++
++import json
++import os
++import traceback
++from pathlib import Path
++
++import browsergym.miniwob  # noqa: F401, registers MiniWoB envs
++import gymnasium as gym
++
++from polyskill.evaluation import eval_loop
++from polyskill.evaluation.eval_config import AgentConfig, BenchmarkConfig
++from polyskill.trajectory import load_trajectory
++from polyskill.core.simple_inducer import SimpleSkillInducer
++
++
++ROOT = Path.home() / "PolySkill-WebArena-Shopping"
++OUT_DIR = ROOT / "results" / "miniwob_polyskill_all"
++SKILL_DIR = ROOT / "results" / "miniwob_polyskill_skills"
++
++# 这里故意不删除 SKILL_DIR，因为这次实验要验证：
++# 前面已经学到的 skill 是否能在后续任务中被继续读取和复用。
++OUT_DIR.mkdir(parents=True, exist_ok=True)
++SKILL_DIR.mkdir(parents=True, exist_ok=True)
++
++
++def make_agent_config() -> AgentConfig:
++    """
++    创建 PolySkill 自己的 skill-induction agent 配置。
++
++    hsm_v3_with_polyskill 是 dev 分支里接入 skill induction 的 agent。
++    model 走 openai-compatible provider，实际 base_url/key 从环境变量读取：
++    POLYSKILL_OSS_API_BASE
++    POLYSKILL_OSS_API_KEY
++    """
++    return AgentConfig(
++        name="hsm_v3_with_polyskill",
++        model={
++            "provider": "openai-compatible",
++            "name": "deepseek-chat",
++            "temperature": 0.0,
++            "max_tokens": 256,
++        },
++        enable_skill_induction=True,
++        skill_storage_path=str(SKILL_DIR),
++        auto_export_skills=True,
++    )
++
++
++def collect_miniwob_envs() -> list[str]:
++    """
++    从 gym registry 里读取全部 MiniWoB 任务。
++    这样不用手写 125 个任务名。
++    """
++    env_ids = sorted(
++        env_id
++        for env_id in gym.envs.registry.keys()
++        if env_id.startswith("browsergym/miniwob.")
++    )
++    return env_ids
++
++
++def safe_load_trajectory(task_dir: Path):
++    """
++    尝试读取 PolySkill 保存的 trajectory。
++    如果某个任务中途失败或文件格式异常，不让整个全量实验崩掉。
++    """
++    try:
++        return load_trajectory(str(task_dir))
++    except Exception as exc:
++        print(f"  Could not load trajectory: {exc}")
++        return None
++
++
++def main() -> None:
++    if not os.environ.get("MINIWOB_URL"):
++        raise RuntimeError("MINIWOB_URL is not set. Example: export MINIWOB_URL=http://localhost:8080/miniwob/")
++
++    if not os.environ.get("POLYSKILL_OSS_API_KEY"):
++        raise RuntimeError("POLYSKILL_OSS_API_KEY is not set. Please export your DeepSeek key.")
++
++    env_ids = collect_miniwob_envs()
++    print(f"registered MiniWoB tasks: {len(env_ids)}")
++    print(f"output dir: {OUT_DIR}")
++    print(f"skill dir: {SKILL_DIR}")
++
++    agent_config = make_agent_config()
++    benchmark_config = BenchmarkConfig(
++        dataset="miniwob",
++        max_steps=10,
++        headless=True,
++    )
++
++    inducer = SimpleSkillInducer(storage_path=str(SKILL_DIR))
++    items = []
++
++    for index, env_id in enumerate(env_ids):
++        safe_name = env_id.replace("/", "_").replace(".", "_")
++        task_dir = OUT_DIR / f"{index:03d}_{safe_name}"
++        task_dir.mkdir(parents=True, exist_ok=True)
++
++        print("=" * 80)
++        print(f"[{index + 1}/{len(env_ids)}] {env_id}")
++        print(f"task_dir: {task_dir}")
++
++        item = {
++            "index": index,
++            "env_id": env_id,
++            "success": False,
++            "reward": 0.0,
++            "steps": None,
++            "goal": None,
++            "actions": [],
++            "skill_induced": None,
++            "output_dir": str(task_dir),
++            "error": None,
++        }
++
++        try:
++            reward = eval_loop.run_example(
++                env_id,
++                None,
++                agent_config,
++                benchmark_config,
++                debug_dirs=[str(task_dir)],
++                timeout=180,
++            )
++            item["reward"] = float(reward or 0.0)
++
++            trajectory = safe_load_trajectory(task_dir)
++            if trajectory is not None:
++                item["goal"] = getattr(trajectory, "goal", None)
++                item["steps"] = len(getattr(trajectory, "actions", []) or [])
++                item["actions"] = list(getattr(trajectory, "actions", []) or [])
++                item["success"] = bool(getattr(trajectory, "success", False)) or item["reward"] > 0
++
++                if item["success"]:
++                    skill = inducer.induce_skills_from_agent_state(
++                        actions=item["actions"],
++                        task=item["goal"] or env_id,
++                        success=True,
++                    )
++                    if skill is not None:
++                        item["skill_induced"] = getattr(skill, "name", None)
++                        inducer.save_state()
++                        print(f"  skill induced: {item['skill_induced']}")
++
++            print(f"  reward: {item['reward']}")
++            print(f"  success: {item['success']}")
++            print(f"  steps: {item['steps']}")
++            print(f"  actions: {item['actions'][:5]}")
++
++        except Exception as exc:
++            item["error"] = repr(exc)
++            print(f"  ERROR: {exc}")
++            traceback.print_exc()
++
++        items.append(item)
++
++        # 每跑完一个任务就保存一次 summary，避免中途断电/卡死后结果丢失。
++        success_count = sum(1 for x in items if x["success"])
++        current_summary = {
++            "benchmark": "MiniWoB all registered tasks",
++            "total_registered": len(env_ids),
++            "completed": len(items),
++            "success": success_count,
++            "failed": len(items) - success_count,
++            "success_rate_so_far": success_count / len(items) if items else 0.0,
++            "skill_storage_path": str(SKILL_DIR),
++            "items": items,
++        }
++        (OUT_DIR / "summary.json").write_text(
++            json.dumps(current_summary, ensure_ascii=False, indent=2)
++        )
++
++    final_success = sum(1 for x in items if x["success"])
++    skills_path = SKILL_DIR / "skills.json"
++    skills_learned = None
++    if skills_path.exists():
++        try:
++            skills_data = json.loads(skills_path.read_text())
++            skills_learned = len(skills_data.get("skills", []))
++        except Exception:
++            skills_learned = None
++
++    summary = {
++        "benchmark": "MiniWoB all registered tasks",
++        "total": len(items),
++        "success": final_success,
++        "failed": len(items) - final_success,
++        "success_rate": final_success / len(items) if items else 0.0,
++        "skills_learned": skills_learned,
++        "skill_storage_path": str(SKILL_DIR),
++        "items": items,
++    }
++
++    summary_path = OUT_DIR / "summary.json"
++    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2))
++
++    print("=" * 80)
++    print(f"summary: {summary_path}")
++    print(f"success_rate: {summary['success_rate']}")
++    print(f"skills_learned: {skills_learned}")
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/run_miniwob_polyskill_benchmark.py b/scripts/local/run_miniwob_polyskill_benchmark.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_polyskill_benchmark.py
+@@ -0,0 +1,150 @@
++"""
++Run a small MiniWoB benchmark subset with PolySkill's own framework.
++
++This script intentionally does not implement a custom agent. It uses:
++- polyskill.evaluation.eval_loop.run_example
++- polyskill.agents HSM agent selected by name="hsm_v3_with_polyskill"
++- polyskill.trajectory.load_trajectory
++- polyskill.core.simple_inducer.SimpleSkillInducer
++
++Experiment flow:
++1. Run a list of real BrowserGym MiniWoB tasks.
++2. Save each task trajectory into results/miniwob_polyskill_benchmark.
++3. If a task succeeds, induce a skill from the successful action trajectory.
++4. Save a benchmark summary and a skill library.
++"""
++
++import json
++from pathlib import Path
++
++import browsergym.miniwob  # Registers MiniWoB envs.
++
++from polyskill.evaluation import eval_loop
++from polyskill.evaluation.eval_config import AgentConfig, BenchmarkConfig
++from polyskill.trajectory import load_trajectory
++from polyskill.core.simple_inducer import SimpleSkillInducer
++
++
++TASKS = [
++    "browsergym/miniwob.click-button",
++    "browsergym/miniwob.click-test",
++    "browsergym/miniwob.click-link",
++    "browsergym/miniwob.click-checkboxes",
++    "browsergym/miniwob.click-dialog",
++    "browsergym/miniwob.click-tab",
++    "browsergym/miniwob.focus-text",
++    "browsergym/miniwob.enter-text",
++    "browsergym/miniwob.choose-list",
++    "browsergym/miniwob.ascending-numbers",
++]
++
++
++def make_agent_config(skill_storage_path: Path) -> AgentConfig:
++    return AgentConfig(
++        name="hsm_v3_with_polyskill",
++        model={
++            "provider": "openai-compatible",
++            "name": "deepseek-chat",
++            "temperature": 0.0,
++            "max_tokens": 256,
++        },
++        enable_skill_induction=True,
++        skill_storage_path=str(skill_storage_path),
++        auto_export_skills=True,
++    )
++
++
++def main():
++    root = Path.home() / "PolySkill-WebArena-Shopping"
++    out_root = root / "results/miniwob_polyskill_benchmark"
++    skill_root = root / "results/miniwob_polyskill_skills"
++    out_root.mkdir(parents=True, exist_ok=True)
++    skill_root.mkdir(parents=True, exist_ok=True)
++
++    inducer = SimpleSkillInducer(storage_path=str(skill_root))
++
++    items = []
++    success_count = 0
++    skills_learned = 0
++
++    for idx, env_id in enumerate(TASKS):
++        task_dir = out_root / f"{idx:02d}_{env_id.split('/')[-1].replace('.', '_')}"
++        task_dir.mkdir(parents=True, exist_ok=True)
++
++        print("=" * 80)
++        print(f"[{idx+1}/{len(TASKS)}] {env_id}")
++        print("output:", task_dir)
++
++        agent_config = make_agent_config(skill_root)
++        benchmark_config = BenchmarkConfig(dataset="miniwob", max_steps=10, headless=True)
++
++        reward = eval_loop.run_example(
++            env_id,
++            None,
++            agent_config,
++            benchmark_config,
++            debug_dirs=[str(task_dir)],
++            timeout=180,
++        )
++
++        traj = load_trajectory(str(task_dir))
++        success = bool(traj.success) or reward > 0
++        if success:
++            success_count += 1
++
++        skill_name = None
++        if success:
++            skill = inducer.induce_skills_from_agent_state(
++                actions=traj.actions,
++                task=traj.goal,
++                success=True,
++            )
++            inducer.save_state()
++            if skill is not None:
++                skills_learned += 1
++                skill_name = skill.name
++
++        item = {
++            "index": idx,
++            "env_id": env_id,
++            "goal": traj.goal,
++            "reward": reward,
++            "success": success,
++            "steps": len(traj.steps),
++            "actions": traj.actions,
++            "skill_induced": skill_name,
++            "output_dir": str(task_dir),
++        }
++        items.append(item)
++
++        print("goal:", traj.goal)
++        print("reward:", reward)
++        print("success:", success)
++        print("steps:", len(traj.steps))
++        print("skill_induced:", skill_name)
++        print("actions:")
++        for i, action in enumerate(traj.actions):
++            print(f"  {i}. {action}")
++
++    summary = {
++        "benchmark": "MiniWoB subset",
++        "total": len(items),
++        "success": success_count,
++        "failed": len(items) - success_count,
++        "success_rate": success_count / len(items) if items else 0.0,
++        "skills_learned": skills_learned,
++        "skill_storage_path": str(skill_root),
++        "items": items,
++    }
++
++    summary_path = out_root / "summary.json"
++    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
++
++    print("=" * 80)
++    print("summary:", summary_path)
++    print("success_rate:", summary["success_rate"])
++    print("skills_learned:", skills_learned)
++
++
++if __name__ == "__main__":
++    main()
+
+diff --git a/scripts/local/run_miniwob_polyskill_resume.py b/scripts/local/run_miniwob_polyskill_resume.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/local/run_miniwob_polyskill_resume.py
+@@ -0,0 +1,196 @@
++"""
++Resume all-MiniWoB PolySkill run from the existing summary.json.
++
++这段脚本做什么：
++1. 读取已经跑过的 summary.json；
++2. 找到已经完成的任务 index；
++3. 从下一个 MiniWoB 任务继续跑；
++4. 继续复用同一个 skill library；
++5. 每完成一个任务就更新 summary.json，避免中断后丢失结果。
++"""
++
++import json
++import os
++import traceback
++from pathlib import Path
++
++import browsergym.miniwob  # noqa: F401, registers MiniWoB envs
++import gymnasium as gym
++
++from polyskill.evaluation import eval_loop
++from polyskill.evaluation.eval_config import AgentConfig, BenchmarkConfig
++from polyskill.trajectory import load_trajectory
++from polyskill.core.simple_inducer import SimpleSkillInducer
++
++
++ROOT = Path.home() / "PolySkill-WebArena-Shopping"
++OUT_DIR = ROOT / "results" / "miniwob_polyskill_all"
++SKILL_DIR = ROOT / "results" / "miniwob_polyskill_skills"
++SUMMARY_PATH = OUT_DIR / "summary.json"
++
++
++def make_agent_config() -> AgentConfig:
++    return AgentConfig(
++        name="hsm_v3_with_polyskill",
++        model={
++            "provider": "openai-compatible",
++            "name": "deepseek-chat",
++            "temperature": 0.0,
++            "max_tokens": 256,
++        },
++        enable_skill_induction=True,
++        skill_storage_path=str(SKILL_DIR),
++        auto_export_skills=True,
++    )
++
++
++def collect_miniwob_envs() -> list[str]:
++    return sorted(
++        env_id
++        for env_id in gym.envs.registry.keys()
++        if env_id.startswith("browsergym/miniwob.")
++    )
++
++
++def load_existing_items() -> list[dict]:
++    if not SUMMARY_PATH.exists():
++        return []
++    data = json.loads(SUMMARY_PATH.read_text())
++    return data.get("items", [])
++
++
++def safe_load_trajectory(task_dir: Path):
++    try:
++        return load_trajectory(str(task_dir))
++    except Exception as exc:
++        print(f"  Could not load trajectory: {exc}")
++        return None
++
++
++def save_summary(env_ids: list[str], items: list[dict]) -> None:
++    success_count = sum(1 for x in items if x.get("success"))
++    skills_path = SKILL_DIR / "skills.json"
++    skills_learned = None
++    if skills_path.exists():
++        try:
++            skills_data = json.loads(skills_path.read_text())
++            skills_learned = len(skills_data.get("skills", []))
++        except Exception:
++            skills_learned = None
++
++    summary = {
++        "benchmark": "MiniWoB all registered tasks",
++        "total_registered": len(env_ids),
++        "completed": len(items),
++        "success": success_count,
++        "failed": len(items) - success_count,
++        "success_rate_so_far": success_count / len(items) if items else 0.0,
++        "skills_learned": skills_learned,
++        "skill_storage_path": str(SKILL_DIR),
++        "items": items,
++    }
++    SUMMARY_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2))
++
++
++MAX_COMPLETED = 100
++
++
++def main() -> None:
++    if not os.environ.get("MINIWOB_URL"):
++        raise RuntimeError("MINIWOB_URL is not set.")
++    if not os.environ.get("POLYSKILL_OSS_API_KEY"):
++        raise RuntimeError("POLYSKILL_OSS_API_KEY is not set.")
++
++    env_ids = collect_miniwob_envs()
++    existing_items = load_existing_items()
++    completed_indices = {item["index"] for item in existing_items}
++
++    print(f"registered MiniWoB tasks: {len(env_ids)}")
++    print(f"already completed: {len(existing_items)}")
++    print(f"resume output dir: {OUT_DIR}")
++    print(f"skill dir: {SKILL_DIR}")
++
++    agent_config = make_agent_config()
++    benchmark_config = BenchmarkConfig(dataset="miniwob", max_steps=10, headless=True)
++    inducer = SimpleSkillInducer(storage_path=str(SKILL_DIR))
++
++    items = existing_items
++
++    for index, env_id in enumerate(env_ids):
++        if len(items) >= MAX_COMPLETED:
++            print(f"Reached MAX_COMPLETED={MAX_COMPLETED}; stopping.")
++            break
++        if index in completed_indices:
++            continue
++
++        safe_name = env_id.replace("/", "_").replace(".", "_")
++        task_dir = OUT_DIR / f"{index:03d}_{safe_name}"
++        task_dir.mkdir(parents=True, exist_ok=True)
++
++        print("=" * 80)
++        print(f"[{index + 1}/{len(env_ids)}] {env_id}")
++        print(f"task_dir: {task_dir}")
++
++        item = {
++            "index": index,
++            "env_id": env_id,
++            "success": False,
++            "reward": 0.0,
++            "steps": None,
++            "goal": None,
++            "actions": [],
++            "skill_induced": None,
++            "output_dir": str(task_dir),
++            "error": None,
++        }
++
++        try:
++            reward = eval_loop.run_example(
++                env_id,
++                None,
++                agent_config,
++                benchmark_config,
++                debug_dirs=[str(task_dir)],
++                timeout=180,
++            )
++            item["reward"] = float(reward or 0.0)
++
++            trajectory = safe_load_trajectory(task_dir)
++            if trajectory is not None:
++                item["goal"] = getattr(trajectory, "goal", None)
++                item["steps"] = len(getattr(trajectory, "actions", []) or [])
++                item["actions"] = list(getattr(trajectory, "actions", []) or [])
++                item["success"] = bool(getattr(trajectory, "success", False)) or item["reward"] > 0
++
++                if item["success"]:
++                    skill = inducer.induce_skills_from_agent_state(
++                        actions=item["actions"],
++                        task=item["goal"] or env_id,
++                        success=True,
++                    )
++                    if skill is not None:
++                        item["skill_induced"] = getattr(skill, "name", None)
++                        inducer.save_state()
++                        print(f"  skill induced: {item['skill_induced']}")
++
++            print(f"  reward: {item['reward']}")
++            print(f"  success: {item['success']}")
++            print(f"  steps: {item['steps']}")
++            print(f"  actions: {item['actions'][:5]}")
++
++        except Exception as exc:
++            item["error"] = repr(exc)
++            print(f"  ERROR: {exc}")
++            traceback.print_exc()
++
++        items.append(item)
++        items.sort(key=lambda x: x["index"])
++        save_summary(env_ids, items)
++
++    save_summary(env_ids, items)
++    print("=" * 80)
++    print(f"summary: {SUMMARY_PATH}")
++
++
++if __name__ == "__main__":
++    main()

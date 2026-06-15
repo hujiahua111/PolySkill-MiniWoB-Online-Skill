@@ -235,15 +235,7 @@ class PolymorphicInducer(LLMBasedInducer):
             return responses
 
         try:
-            if hasattr(self.llm_client, "completion"):  # litellm module
-                resp = self.llm_client.completion(
-                    model=self.llm_config.model_name,
-                    messages=messages,
-                    temperature=self.llm_config.temperature,
-                    max_tokens=self.llm_config.max_tokens,
-                )
-                responses.append(resp.choices[0].message.content)
-            elif hasattr(self.llm_client, "generate"):  # FoundationModel
+            if hasattr(self.llm_client, "generate"):  # FoundationModel
                 out = self.llm_client.generate(
                     messages=messages,
                     max_tokens=self.llm_config.max_tokens,
@@ -253,6 +245,14 @@ class PolymorphicInducer(LLMBasedInducer):
                     responses.extend(out)
                 else:
                     responses.append(out)
+            elif hasattr(self.llm_client, "completion"):  # litellm module
+                resp = self.llm_client.completion(
+                    model=self.llm_config.model_name,
+                    messages=messages,
+                    temperature=self.llm_config.temperature,
+                    max_tokens=self.llm_config.max_tokens,
+                )
+                responses.append(resp.choices[0].message.content)
         except Exception as e:
             self.logger.error(f"Polymorphic induction: LLM call failed: {e}")
             raise

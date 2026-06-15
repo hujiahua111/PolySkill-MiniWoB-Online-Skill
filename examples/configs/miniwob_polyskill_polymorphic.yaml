@@ -1,0 +1,38 @@
+run_name: miniwob_polyskill_polymorphic
+skill_induction:
+  enabled: true
+  judge_method: webjudge_general
+  judge_model:
+    provider: litellm
+    name: openai/deepseek-chat
+    temperature: 0.0
+    max_tokens: 2048
+  use_polymorphism: true
+  storage_path: /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_polymorphic_skills/
+  score_threshold: 3
+  use_reward_signal: true
+  domain: miniwob
+  site: miniwob
+runner:
+  threads: 1
+  output_dir: /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_polymorphic_run_round2
+  seed: 42
+  timeout_secs: 300
+model_configs:
+  deepseek:
+    provider: litellm
+    name: openai/deepseek-chat
+    temperature: 0.0
+    max_tokens: 512
+benchmarks:
+  miniwob-polymorphic:
+    dataset: miniwob
+    max_examples: 50
+    max_steps: 50
+    headless: true
+    reset_env: false
+agents:
+  default:
+    name: hsm_v3
+    model_config_name: deepseek
+    max_actions_per_step: 5

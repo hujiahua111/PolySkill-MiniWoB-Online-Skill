@@ -13,6 +13,9 @@ usable trajectory.
 from __future__ import annotations
 
 import logging
+import os
+import json
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from polyskill.agents.base import Agent, BasicFMAgent
@@ -83,6 +86,16 @@ The immediate subtask to accomplish right now is:
 Here is the set of actions you can use, given as Python function documentation:
 {actions}
 
+Action selection rule:
+- Learned skill actions are reusable shortcuts, not mandatory choices.
+- If a learned skill matches the current subtask, its signature arguments can be
+  inferred from the goal or current page, and the current page contains the
+  elements that skill needs, prefer calling that learned skill.
+- Otherwise use primitive BrowserGym actions or semantic locator actions such as
+  fill_located, click_located, and select_option_located.
+- Do not call a learned skill when its required arguments or target elements are
+  ambiguous.
+
 Here is the current accessibility tree of the page (numbers in [] are element
 bids you pass as string arguments):
 {axtree}
@@ -144,11 +157,55 @@ class _ExecutorAgent(BasicFMAgent):
                 error=err,
             )
             response = self.act_model(prompt)
-            action = self.extract_action(response)
+            extracted_action = self.extract_action(response)
+            action = extracted_action
+            used_fallback = False
             if not action:
                 action = "noop()"
+                used_fallback = True
+
+            debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
+            if debug_dir:
+                out_dir = Path(debug_dir).expanduser()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                idx = len(list(out_dir.glob("executor_debug_*.json"))) + 1
+                payload = {
+                    "kind": "executor_debug",
+                    "goal": goal,
+                    "subtask": subtask,
+                    "prompt": prompt,
+                    "response": response,
+                    "extracted_action": extracted_action,
+                    "final_action": action,
+                    "used_fallback": used_fallback,
+                    "last_action_error": obs.get("last_action_error") if isinstance(obs, dict) else None,
+                }
+                (out_dir / f"executor_debug_{idx:04d}.json").write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
+
             return action, meta
         except Exception as e:  # noqa: BLE001 - never break the rollout
+            debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
+            if debug_dir:
+                out_dir = Path(debug_dir).expanduser()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                idx = len(list(out_dir.glob("executor_debug_*.json"))) + 1
+                payload = {
+                    "kind": "executor_debug",
+                    "goal": goal if "goal" in locals() else None,
+                    "subtask": subtask,
+                    "prompt": prompt if "prompt" in locals() else None,
+                    "response": response if "response" in locals() else None,
+                    "exception": repr(e),
+                    "final_action": "noop()",
+                    "used_fallback": True,
+                }
+                (out_dir / f"executor_debug_{idx:04d}.json").write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
             logger.warning("Executor act failed (%s); emitting noop().", e)
             return "noop()", meta
 

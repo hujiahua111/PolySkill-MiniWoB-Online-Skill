@@ -117,6 +117,39 @@ def _trajectory_action_strings(trajectory_data: Any) -> list:
     return actions
 
 
+def _trajectory_action_context_strings(trajectory_data: Any) -> list:
+    """Extract action strings enriched with saved bid semantics when available."""
+    if not hasattr(trajectory_data, "steps"):
+        return _trajectory_action_strings(trajectory_data)
+
+    enriched = []
+    for step in getattr(trajectory_data, "steps", []) or []:
+        action = (step or {}).get("action")
+        if not action:
+            continue
+        action = str(action).strip()
+        obs = (step or {}).get("obs") or {}
+        semantics = obs.get("action_bid_semantics") or {}
+        if semantics:
+            parts = []
+            for bid, info in semantics.items():
+                role = info.get("role", "")
+                name = info.get("name") or info.get("text") or ""
+                raw = info.get("raw", "")
+                label = f"bid {bid}"
+                if role:
+                    label += f" role={role!r}"
+                if name:
+                    label += f" name={name!r}"
+                if raw:
+                    label += f" raw={raw!r}"
+                parts.append(label)
+            if parts:
+                action = f"{action}  # bid semantics: {'; '.join(parts)}"
+        enriched.append(action)
+    return enriched or _trajectory_action_strings(trajectory_data)
+
+
 def _induce_polymorphic_skill(skill_inducer, trajectory_data: Any, task: str,
                               skill_config: Dict[str, Any]):
     """Drive the polymorphic inducer for a single trajectory.
@@ -124,7 +157,7 @@ def _induce_polymorphic_skill(skill_inducer, trajectory_data: Any, task: str,
     Resolves ``domain``/``site`` from skill_config (falling back to trajectory metadata),
     then calls :meth:`PolymorphicInducer.induce`.
     """
-    action_strings = _trajectory_action_strings(trajectory_data)
+    action_strings = _trajectory_action_context_strings(trajectory_data)
     if not action_strings:
         logger.warning("Polymorphic induction: no actions in trajectory")
         return None
@@ -219,6 +252,60 @@ def _save_judge_result(trajectory_path: str, result: dict, success: bool):
         logger.error(f"Failed to save judge result: {e}")
 
 
+def _persist_polymorphic_skill(storage_path: str, skill: Any, task: str) -> None:
+    """Persist a PolymorphicInducer skill for inspection and later reuse.
+
+    The dev branch's PolymorphicInducer returns a Skill object but does not
+    write it to disk. The online runner expects skills to be discoverable from
+    storage_path before the next task. This helper records both JSON metadata
+    and the generated Python source.
+    """
+    import json
+    from datetime import datetime
+    from pathlib import Path
+
+    root = Path(storage_path)
+    root.mkdir(parents=True, exist_ok=True)
+    source_dir = root / "polymorphic_sources"
+    source_dir.mkdir(parents=True, exist_ok=True)
+
+    name = getattr(skill, "name", "unnamed_skill")
+    content = getattr(skill, "content", "")
+    metadata = getattr(skill, "metadata", None)
+    extra = getattr(metadata, "extra", {}) if metadata is not None else {}
+
+    source_path = source_dir / f"{name}.py"
+    source_path.write_text(content or "")
+
+    record = {
+        "id": getattr(skill, "id", name),
+        "name": name,
+        "description": getattr(skill, "description", ""),
+        "task_examples": getattr(skill, "task_examples", [task]),
+        "content_file": str(source_path),
+        "metadata": {
+            "source": getattr(metadata, "source", None) if metadata is not None else None,
+            "tags": list(getattr(metadata, "tags", []) or []) if metadata is not None else [],
+            "extra": extra,
+        },
+        "created": datetime.now().isoformat(),
+    }
+
+    skills_file = root / "polymorphic_skills.json"
+    if skills_file.exists():
+        try:
+            data = json.loads(skills_file.read_text())
+        except Exception:
+            data = {"skills": []}
+    else:
+        data = {"skills": []}
+
+    existing = [s for s in data.get("skills", []) if s.get("id") != record["id"]]
+    existing.append(record)
+    data["skills"] = existing
+    skills_file.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
 async def process_task_for_skills(
     trajectory_path: str,
     task: str,
@@ -302,6 +389,8 @@ async def process_task_for_skills(
             skill = skill_inducer.induce_skill(trajectory_data, task)
 
         if skill:
+            if use_polymorphism:
+                _persist_polymorphic_skill(storage_path, skill, task)
             success_count = getattr(
                 skill, "success_count", getattr(getattr(skill, "metadata", None), "success_count", 1)
             )
@@ -365,6 +454,15 @@ def process_task_for_skills_sync(
 def get_current_skills(storage_path: str = "./learned_skills/") -> list:
     """Get current skills for an agent to use."""
     try:
+        import json
+        from pathlib import Path
+
+        poly_file = Path(storage_path) / "polymorphic_skills.json"
+        if poly_file.exists():
+            skills = json.loads(poly_file.read_text()).get("skills", [])
+            logger.info(f"Loaded {len(skills)} polymorphic skills for agent")
+            return skills
+
         skill_inducer = get_skill_inducer(storage_path=storage_path)
         skills = skill_inducer.get_skills()
         logger.info(f"Loaded {len(skills)} skills for agent")
@@ -377,6 +475,24 @@ def get_current_skills(storage_path: str = "./learned_skills/") -> list:
 def get_skills_summary(storage_path: str = "./learned_skills/") -> str:
     """Get a summary of current skills."""
     try:
+        import json
+        from pathlib import Path
+
+        poly_file = Path(storage_path) / "polymorphic_skills.json"
+        if poly_file.exists():
+            skills = json.loads(poly_file.read_text()).get("skills", [])
+            if not skills:
+                return "No polymorphic skills available"
+
+            lines = [f"Total polymorphic skills: {len(skills)}"]
+            for i, skill in enumerate(skills, 1):
+                extra = skill.get("metadata", {}).get("extra", {})
+                cls = extra.get("abstract_class", "AbstractSite")
+                method = extra.get("method_name", skill.get("name", "unknown"))
+                desc = skill.get("description", "")
+                lines.append(f"{i}. {cls}.{method}: {desc}")
+            return "\n".join(lines)
+
         skill_inducer = get_skill_inducer(storage_path=storage_path)
         return skill_inducer.export_skills_summary()
     except Exception as e:

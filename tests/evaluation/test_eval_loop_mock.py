@@ -23,12 +23,14 @@ class _DummyEnv:
 
     def reset(self, **kw):
         return ({"goal": "do the thing",
+                 "axtree_txt": "RootWebArea\n  [1] button 'OK'",
                  "screenshot": __import__("numpy").zeros((2, 2, 3), "uint8"),
                  "last_action_error": ""}, {})
 
     def step(self, action):
         self._n += 1
         return ({"goal": "do the thing",
+                 "axtree_txt": "RootWebArea\n  [1] button 'OK'",
                  "screenshot": __import__("numpy").zeros((2, 2, 3), "uint8"),
                  "last_action_error": ""}, 1.0, True, False, {})
 
@@ -46,3 +48,29 @@ def test_run_example_writes_clean_trajectory(tmp_path, monkeypatch):
     assert r == 1.0
     t = load_trajectory(str(tmp_path))
     assert t.actions == ["click('1')"] and t.success is True
+    obs = t.steps[0]["obs"]
+    assert obs["axtree_txt"] == "RootWebArea\n  [1] button 'OK'"
+    assert obs["bid_semantics"]["1"]["role"] == "button"
+    assert obs["bid_semantics"]["1"]["name"] == "OK"
+    assert obs["action_bid_semantics"]["1"]["raw"] == "[1] button 'OK'"
+
+
+def test_bid_semantics_preserves_nearby_label_context():
+    axtree = """RootWebArea 'Login User Task', focused
+    [14] paragraph ''
+        [15] LabelText ''
+            StaticText 'Username'
+        [16] textbox ''
+    [17] paragraph ''
+        [18] LabelText ''
+            StaticText 'Password'
+        [19] textbox ''
+    [20] button 'Login'
+"""
+    bid_map = eval_loop._parse_bid_semantics(axtree)
+
+    assert bid_map["16"]["role"] == "textbox"
+    assert bid_map["16"]["text"] == "Username"
+    assert bid_map["19"]["role"] == "textbox"
+    assert bid_map["19"]["text"] == "Password"
+    assert bid_map["20"]["name"] == "Login"

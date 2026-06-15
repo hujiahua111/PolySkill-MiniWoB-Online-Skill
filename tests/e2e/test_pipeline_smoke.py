@@ -122,6 +122,7 @@ def test_full_pipeline_stubbed(tmp_path, monkeypatch):
 )
 def test_miniwob_real(tmp_path):
     import gymnasium as gym
+    import browsergym.miniwob  # Registers MiniWoB tasks with Gymnasium.
 
     env_ids = [e for e in gym.envs.registry if "miniwob" in e]
     assert env_ids, "no miniwob envs registered"

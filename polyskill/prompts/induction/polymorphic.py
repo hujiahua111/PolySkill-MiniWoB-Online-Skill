@@ -74,6 +74,16 @@ BrowserGym primitives you may use inside concrete method bodies:
   fill(bid, value)        # type `value` into the element with the given bid
   keyboard_press(key)     # press a keyboard key, e.g. 'Enter'
   select(bid, option)     # select an option in a dropdown
+  locate_element(role=None, name_contains=None, text_contains=None, index=0)
+                          # find the current bid of an element by role/label/text
+  locate_elements(role=None, name_contains=None, text_contains=None, limit=10)
+                          # find multiple current bids by role/label/text
+  fill_located(value, role="textbox", name_contains=None, text_contains=None, index=0)
+                          # locate a field semantically, then fill it
+  click_located(role="button", name_contains=None, text_contains=None, index=0)
+                          # locate an element semantically, then click it
+  select_option_located(option, role="combobox", name_contains=None, text_contains=None, index=0)
+                          # locate a select/combobox semantically, then select an option
 
 Rules:
 - Output exactly ONE python code block (```python ... ```).
@@ -82,6 +92,9 @@ Rules:
   subclass implementing that ONE new method using the primitives derived from the trajectory.
 - Use clear, snake_case method names and typed parameters. Generalize literal values from the
   trajectory into method parameters where it makes sense (e.g. a typed query string).
+- Prefer semantic relocation with `locate_element`, `fill_located`, or `click_located` over
+  hard-coded bids when the trajectory includes bid semantic comments. A hard-coded bid is only
+  acceptable when no semantic cue is available.
 - Do NOT invent unrelated methods. Implement exactly the one skill demonstrated by the trajectory."""
 
 
@@ -162,6 +175,10 @@ Task goal:
 
 Successful trajectory actions (BrowserGym primitives, in order):
 {actions_block}
+
+If an action line has a trailing bid-semantic comment, use it to replace fixed bids with
+semantic relocation. For example, if `fill('12', 'laptop')` says bid 12 is a textbox named
+"Search", prefer `fill_located(query, role="textbox", name_contains="Search")`.
 
 {existing_block}
 Produce exactly ONE ```python``` block with:

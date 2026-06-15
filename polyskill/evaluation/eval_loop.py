@@ -8,12 +8,14 @@ written, so the downstream judge always has a trajectory to read -- even on fail
 from __future__ import annotations
 
 import gzip
+import ast
 import json
 import logging
 import os
 import pickle
+import re
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import gymnasium as gym  # module global so tests can monkeypatch eval_loop.gym.make
 
@@ -47,6 +49,92 @@ def _extract_goal(obs: dict) -> str:
         elif msg:
             parts.append(str(msg))
     return "\n".join(parts)
+
+
+def _extract_axtree(obs: dict) -> str:
+    """Extract the accessibility tree text used by the agent, if available."""
+    txt = obs.get("axtree_txt")
+    if txt:
+        return str(txt)
+    axtree_object = obs.get("axtree_object")
+    if axtree_object is not None:
+        try:
+            from browsergym.utils.obs import flatten_axtree_to_str
+
+            return flatten_axtree_to_str(axtree_object)
+        except Exception:  # noqa: BLE001 - trajectory logging is best-effort
+            return str(axtree_object)
+    return ""
+
+
+_AXTREE_BID_FIRST_RE = re.compile(
+    r"^\s*\[(?P<bid>[^\]]+)\]\s+(?P<role>[A-Za-z][\w-]*)(?:\s+'(?P<name>[^']*)')?(?P<rest>.*)$"
+)
+_AXTREE_BID_LAST_RE = re.compile(
+    r"^\s*(?P<role>[A-Za-z][\w-]*)(?:\s+'(?P<name>[^']*)')?.*?\[(?P<bid>[^\]]+)\]\s*$"
+)
+_AXTREE_STATIC_TEXT_RE = re.compile(r"^\s*StaticText\s+'(?P<text>[^']+)'.*$")
+
+
+def _parse_bid_semantics(axtree: str) -> Dict[str, Dict[str, str]]:
+    """Parse BrowserGym accessibility-tree lines into ``bid -> semantics``."""
+    bid_map: Dict[str, Dict[str, str]] = {}
+    recent_text_by_depth: Dict[int, str] = {}
+    recent_leaf_text = ""
+    for line in (axtree or "").splitlines():
+        depth = len(line) - len(line.lstrip("\t "))
+        static_match = _AXTREE_STATIC_TEXT_RE.match(line)
+        if static_match:
+            recent_leaf_text = static_match.group("text").strip()
+            recent_text_by_depth[depth] = recent_leaf_text
+            continue
+
+        match = _AXTREE_BID_FIRST_RE.match(line) or _AXTREE_BID_LAST_RE.match(line)
+        if not match:
+            continue
+        bid = match.group("bid").strip()
+        role = (match.group("role") or "").strip()
+        name = (match.group("name") or "").strip()
+        context = ""
+        for parent_depth in range(depth - 1, -1, -1):
+            if recent_text_by_depth.get(parent_depth):
+                context = recent_text_by_depth[parent_depth]
+                break
+        if not context and recent_leaf_text:
+            context = recent_leaf_text
+        raw = line.strip()
+        bid_map[bid] = {
+            "role": role,
+            "name": name,
+            "text": name or context,
+            "context": context,
+            "raw": raw,
+        }
+    return bid_map
+
+
+def _extract_action_bids(action: str) -> List[str]:
+    """Return string BID arguments used by common BrowserGym action calls."""
+    bid_actions = {"click", "fill", "hover", "select_option", "focus", "dblclick", "clear"}
+    bids: List[str] = []
+    try:
+        tree = ast.parse(action)
+    except SyntaxError:
+        return bids
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id not in bid_actions or not node.args:
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            bids.append(first.value)
+    return bids
+
+
+def _build_action_bid_semantics(action: str, bid_map: Dict[str, Dict[str, str]]) -> Dict[str, Dict[str, str]]:
+    """Attach semantics only for BIDs actually used by this step's action."""
+    return {bid: bid_map[bid] for bid in _extract_action_bids(action) if bid in bid_map}
 
 
 def run_example(
@@ -113,14 +201,24 @@ def run_example(
             goal = _extract_goal(obs)
             screenshot = obs.get("screenshot")
             err = obs.get("last_action_error", "")
+            axtree = _extract_axtree(obs)
+            bid_semantics = _parse_bid_semantics(axtree)
 
             action, agent_info = agent.get_action(obs)
+            action_bid_semantics = _build_action_bid_semantics(action, bid_semantics)
 
             step = {
                 "step": i,
                 "action": action,
                 "reward": 0.0,
-                "obs": {"goal": goal, "screenshot": screenshot, "last_action_error": err},
+                "obs": {
+                    "goal": goal,
+                    "screenshot": screenshot,
+                    "last_action_error": err,
+                    "axtree_txt": axtree,
+                    "bid_semantics": bid_semantics,
+                    "action_bid_semantics": action_bid_semantics,
+                },
             }
             with gzip.open(os.path.join(out_dir, f"step_{i}.pkl.gz"), "wb") as f:
                 pickle.dump(step, f)

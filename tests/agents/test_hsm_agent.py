@@ -86,3 +86,62 @@ def test_planner_runs_without_explicit_reset(monkeypatch):
     assert info.get("subtask") is not None
     assert "search box" in info["subtask"]
     assert isinstance(action, str) and action
+
+
+def test_semantic_location_actions_are_available():
+    agent = hsm_agent.HsmV3ASIAgent(
+        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
+        action_file_path=None,
+    )
+
+    doc = agent.action_set.describe(with_long_description=True, with_examples=True)
+    assert "locate_element(" in doc
+    assert "locate_elements(" in doc
+    assert "fill_located(" in doc
+    assert "click_located(" in doc
+    assert "select_option_located(" in doc
+
+
+def test_semantic_location_helpers_are_in_executable_action_code():
+    agent = hsm_agent.HsmV3ASIAgent(
+        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
+        action_file_path=None,
+    )
+
+    code = agent.action_set.to_python_code("click_located(role='button', name_contains='Submit')")
+
+    assert "_BROWSERGYM_BID_ATTR =" in code
+    assert "def _normalize_role(" in code
+    assert "def _semantic_bid_candidates_from_dom(" in code
+    assert "def locate_element(" in code
+    assert "def click_located(" in code
+
+
+def test_executor_prompt_uses_guarded_skill_selection_rule(monkeypatch):
+    from polyskill.model import fm
+
+    prompts = []
+
+    def _capture(self, **kw):
+        prompts.append(kw.get("prompt", ""))
+        return "<action>noop()</action>"
+
+    monkeypatch.setattr(fm.FoundationModel, "generate", _capture)
+    agent = hsm_agent.HsmV3ASIAgent(
+        model_configs={"main": {"provider": "openai", "name": "gpt-4.1"}},
+        action_file_path=None,
+    )
+
+    obs = {
+        "goal": "enter text and submit",
+        "axtree_txt": "textbox 'Name' [3]\nbutton 'Submit' [4]",
+        "last_action_error": "",
+    }
+    agent.executor.act(subtask="enter text", obs=obs, goal=obs["goal"])
+
+    executor_prompt = prompts[-1]
+    assert "Learned skill actions are reusable shortcuts, not mandatory choices." in executor_prompt
+    assert "matches the current subtask" in executor_prompt
+    assert "signature arguments can be" in executor_prompt
+    assert "current page contains the" in executor_prompt
+    assert "Otherwise use primitive BrowserGym actions" in executor_prompt

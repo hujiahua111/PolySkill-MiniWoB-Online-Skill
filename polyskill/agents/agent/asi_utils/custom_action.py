@@ -11,6 +11,9 @@ from browsergym.core.action.highlevel import (
 )
 
 from dataclasses import dataclass
+
+from polyskill.agents.agent.asi_utils import semantic_actions as semantic_actions_module
+
 @dataclass
 class HighLevelAction:
     # entrypoint: callable
@@ -108,6 +111,22 @@ if demo_mode is None:
         for _, func in inspect.getmembers(utils, inspect.isfunction):
             self.python_includes += f"""\
 {inspect.getsource(func)}
+
+
+"""
+
+        # Semantic actions depend on private helper functions/constants. The
+        # BrowserGym action executor receives a generated Python program, so
+        # those dependencies must be included explicitly alongside the public
+        # action functions.
+        self.python_includes += f"""\
+_BROWSERGYM_BID_ATTR = {semantic_actions_module._BROWSERGYM_BID_ATTR!r}
+
+
+{inspect.getsource(semantic_actions_module._normalize_role)}
+
+
+{inspect.getsource(semantic_actions_module._semantic_bid_candidates_from_dom)}
 
 
 """

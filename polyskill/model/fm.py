@@ -8,7 +8,8 @@ Routes all four supported models through litellm:
         (POLYSKILL_OSS_API_BASE / POLYSKILL_OSS_API_KEY) — SGLang or OpenRouter.
 """
 from __future__ import annotations
-import os, base64
+import os, base64, json
+from pathlib import Path
 from typing import Any, Optional, Union, List
 from io import BytesIO
 
@@ -19,7 +20,7 @@ _OSS_NAME_MAP = {
     "qwen3-coder-480b-a35b": os.getenv("POLYSKILL_QWEN_SERVED_NAME", "qwen3-coder-480b-a35b"),
     "glm-4.5": os.getenv("POLYSKILL_GLM_SERVED_NAME", "glm-4.5"),
 }
-_OSS_PROVIDERS = {"local", "oss", "openai-compatible", "sglang", "vllm", "openrouter"}
+_OSS_PROVIDERS = {"local", "oss", "openai-compatible", "openai_compatible", "sglang", "vllm", "openrouter"}
 
 
 def _image_to_data_url(img) -> str:
@@ -84,6 +85,19 @@ class FoundationModel:
                  temperature: Optional[float] = None, n: Optional[int] = None,
                  return_raw: bool = False, **kwargs) -> Union[str, tuple, Any]:
         msgs = self._build_messages(messages=messages, prompt=prompt, images=images)
+        debug_dir = os.getenv("POLYSKILL_DEBUG_LOG_DIR")
+        debug_payload = None
+        if debug_dir:
+            debug_payload = {
+                "kind": "foundation_model_call",
+                "provider": self.provider,
+                "name": self.name,
+                "model": self._model_string(),
+                "messages": msgs,
+                "prompt": prompt,
+                "temperature": self.temperature if temperature is None else temperature,
+                "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            }
         call = dict(model=self._model_string(), messages=msgs,
                     temperature=self.temperature if temperature is None else temperature,
                     max_tokens=self.max_tokens if max_tokens is None else max_tokens,
@@ -91,13 +105,48 @@ class FoundationModel:
         n = n if n is not None else self.num_responses
         if n and n > 1:
             call["n"] = n
-        resp = litellm.completion(**call)
+        resp = None
+        result = ""
+        last_empty = False
+        for attempt in range(3):
+            resp = litellm.completion(**call)
+            if return_raw:
+                break
+
+            texts = [c.message.content for c in resp.choices]
+            result = texts if n and n > 1 else texts[0]
+            if result:
+                last_empty = False
+                break
+            last_empty = True
+        if resp is None:
+            resp = litellm.completion(**call)
         if return_raw:
+            if debug_dir and debug_payload is not None:
+                out_dir = Path(debug_dir).expanduser()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                idx = len(list(out_dir.glob("fm_call_*.json"))) + 1
+                debug_payload["response"] = str(resp)
+                debug_payload["return_raw"] = True
+                (out_dir / f"fm_call_{idx:04d}.json").write_text(
+                    json.dumps(debug_payload, ensure_ascii=False, indent=2, default=str),
+                    encoding="utf-8",
+                )
             return resp
-        texts = [c.message.content for c in resp.choices]
-        if n and n > 1:
-            return texts
-        return texts[0]
+
+        if debug_dir and debug_payload is not None:
+            out_dir = Path(debug_dir).expanduser()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            idx = len(list(out_dir.glob("fm_call_*.json"))) + 1
+            debug_payload["response"] = result
+            debug_payload["empty_response_after_retries"] = last_empty
+            debug_payload["return_raw"] = False
+            (out_dir / f"fm_call_{idx:04d}.json").write_text(
+                json.dumps(debug_payload, ensure_ascii=False, indent=2, default=str),
+                encoding="utf-8",
+            )
+
+        return result
 
     # Back-compat helper used by inducers expecting a `.completion(...)` object.
     def completion(self, **kwargs):

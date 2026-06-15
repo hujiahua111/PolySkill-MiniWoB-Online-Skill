@@ -25,6 +25,13 @@ class LLMProvider(Enum):
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     LITELLM = "litellm"
+    OPENAI_COMPATIBLE = "openai-compatible"
+    OPENAI_COMPATIBLE_UNDERSCORE = "openai_compatible"
+    OSS = "oss"
+    LOCAL = "local"
+    SGLANG = "sglang"
+    VLLM = "vllm"
+    OPENROUTER = "openrouter"
 
 
 @dataclass

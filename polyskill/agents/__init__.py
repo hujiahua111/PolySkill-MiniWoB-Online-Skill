@@ -69,6 +69,11 @@ def make_agent(agent_config):
     _set("min_skill_complexity")
     _set("max_skill_complexity")
 
+    # Avoid double-exporting learned skills when an explicit action_file_path
+    # is already provided by an external polymorphic-skill exporter.
+    if getattr(agent_config, "action_file_path", None):
+        kwargs["auto_export_skills"] = False
+
     return HsmV3ASIAgentWithInduction(**kwargs)
 
 

@@ -10,6 +10,7 @@ import os
 from typing import Type, Optional, Dict, Any, List, Tuple
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 
 from polyskill.agents.agent.hsm_agent import HsmV3ASIAgent, _ExecutorAgent
 from polyskill.model import FoundationModel
@@ -104,6 +105,12 @@ class HsmV3ASIAgentWithInduction(HsmV3ASIAgent):
             min_skill_complexity: Minimum actions per skill
             max_skill_complexity: Maximum actions per skill
         """
+        if action_file_path and Path(action_file_path).exists() and auto_export_skills:
+            logger.info(
+                "Using explicit action file %s; disabling internal skill auto-export.",
+                action_file_path,
+            )
+            auto_export_skills = False
         
         # Initialize the base agent
         super().__init__(
