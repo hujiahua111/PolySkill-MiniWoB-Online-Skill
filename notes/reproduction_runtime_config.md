@@ -256,6 +256,63 @@ export MINIWOB_TASK_TIMEOUT_SECONDS=200
 
 如果想从空 skill 库重新开始，应先换一个新的 `--skills` 目录，或者清空旧目录。不要在正式复现时混用旧 skill，否则 online 结果不干净。
 
+### 4.1 无 Skill Baseline 和对照分析
+
+如果需要对照验证 skill 是否真正带来收益，可以用同一份 200-episode 顺序再跑一次 no-skill baseline。该 baseline 满足：
+
+- 使用 `configs/miniwob_200_online_envs.txt` 中的同一任务顺序。
+- 不加载 `induced_polymorphic_actions.py`。
+- 不归纳新 skill。
+- 只让原始 HSM agent 直接执行 MiniWoB 任务。
+
+推荐命令：
+
+```bash
+cd /home/hjy/PolySkill-WebArena-Shopping/code/PolySkill-dev
+
+export POLYSKILL_OSS_API_BASE="你的 OpenAI-compatible API base url"
+export POLYSKILL_OSS_API_KEY="你的 API key"
+export MINIWOB_TASK_TIMEOUT_SECONDS=200
+
+/home/hjy/miniconda3/envs/polyskill-dev/bin/python \
+  scripts/local/run_miniwob_200_no_skill_supervisor.py \
+  --episodes 200 \
+  --model deepseek-v4-pro \
+  --provider openai-compatible \
+  --port 8081 \
+  --max-steps 30 \
+  --task-timeout-seconds 200 \
+  --env-list /home/hjy/PolySkill-WebArena-Shopping/configs/miniwob_200_online_envs.txt \
+  --out /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_no_skill_deepseek_pro \
+  --debug /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_no_skill_debug_deepseek_pro \
+  --skills /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_no_skill_empty_skills \
+  --report /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_no_skill_deepseek_pro_summary.json
+```
+
+注意：`--skills` 必须指向一个没有 `induced_polymorphic_actions.py` 的空目录。如果该目录里已有 learned action 文件，脚本会直接报错，避免误把 skill baseline 跑成 with-skill run。
+
+baseline 跑完后，用下面命令生成对照分析：
+
+```bash
+cd /home/hjy/PolySkill-WebArena-Shopping/code/PolySkill-dev
+
+/home/hjy/miniconda3/envs/polyskill-dev/bin/python \
+  scripts/local/compare_miniwob_200_skill_vs_no_skill.py \
+  --with-skill /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_online_deepseek_pro_summary.json \
+  --no-skill /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_no_skill_deepseek_pro_summary.json \
+  --out-json /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_skill_vs_no_skill_comparison.json \
+  --out-md /home/hjy/PolySkill-WebArena-Shopping/results/miniwob_200_skill_vs_no_skill_comparison.md
+```
+
+对照报告会给出四类结果：
+
+- `with_skill_success && no_skill_fail`：有 skill 成功、无 skill 失败，说明 skill run 可能带来收益。
+- `with_skill_fail && no_skill_success`：无 skill 成功、有 skill 失败，说明 skill run 可能引入负迁移或提示干扰。
+- `both_success`：两者都成功。
+- `both_fail`：两者都失败。
+
+报告还会单独列出 `changed_with_explicit_skill_use`，也就是结果发生变化且 with-skill run 中确实调用了 learned skill 的任务。这一类最适合做论文/报告里的具体案例分析。
+
 ## 5. 每个任务会保存什么
 
 每个 episode 会生成独立目录，例如：
