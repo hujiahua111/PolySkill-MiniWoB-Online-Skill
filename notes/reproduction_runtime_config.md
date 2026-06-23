@@ -41,6 +41,14 @@ $MINIWOB_ROOT/miniwob/html
 $MINIWOB_ROOT/miniwob/registration.py
 ```
 
+MiniWoB 运行环境由三部分组成：
+
+1. `miniwob-plusplus/`：提供 MiniWoB HTML 页面和 `registration.py` 任务注册文件。
+2. `browsergym-miniwob`：Python 包，负责把 MiniWoB task 注册成 `browsergym/miniwob.*` 环境。
+3. `playwright chromium`：浏览器运行环境，负责打开本地 MiniWoB 页面并执行动作。
+
+后面的环境安装步骤会安装 `browsergym-miniwob` 和 Playwright Chromium。
+
 ## 2. 创建 Python 环境
 
 推荐使用 Python 3.10：
