@@ -32,6 +32,49 @@ workspace/
 cd workspace/PolySkill-MiniWoB-Online-Skill
 ```
 
+### 1.1 准备 miniwob-plusplus
+
+在 `workspace/` 目录下 clone MiniWoB：
+
+```bash
+cd workspace
+git clone https://github.com/Farama-Foundation/miniwob-plusplus.git
+```
+
+clone 完之后目录应为：
+
+```text
+workspace/
+├── PolySkill-MiniWoB-Online-Skill/
+└── miniwob-plusplus/
+```
+
+本实验脚本需要用到：
+
+```text
+miniwob-plusplus/miniwob/html
+miniwob-plusplus/miniwob/registration.py
+```
+
+然后进入 PolySkill 仓库，并安装 Python 依赖：
+
+```bash
+cd workspace/PolySkill-MiniWoB-Online-Skill
+conda activate polyskill-dev
+pip install -r requirements.txt
+pip install -e .
+playwright install chromium
+```
+
+确认 MiniWoB 能被 BrowserGym 注册：
+
+```bash
+python - <<'PY'
+import browsergym.miniwob
+print("browsergym.miniwob import ok")
+PY
+```
+
 如果 `miniwob-plusplus` 不在同级目录，可以用环境变量指定：
 
 ```bash
@@ -257,4 +300,3 @@ export MINIWOB_ROOT=/absolute/path/to/miniwob-plusplus
 ```bash
 export POLYSKILL_PYTHON=/path/to/python
 ```
-
