@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
 
-ROOT = Path("/home/hjy/PolySkill-WebArena-Shopping")
+ROOT = Path(os.environ.get("POLYSKILL_WORKDIR", Path.cwd())).resolve()
 
 
 def read_json(path: Path) -> dict[str, Any]:

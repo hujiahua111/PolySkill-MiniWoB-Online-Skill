@@ -26,11 +26,12 @@ from pathlib import Path
 from typing import Any
 
 
-ROOT = Path("/home/hjy/PolySkill-WebArena-Shopping")
-REPO = ROOT / "code" / "PolySkill-dev"
-MINIWOB_HTML = ROOT / "code" / "miniwob-plusplus" / "miniwob" / "html"
-REGISTRATION = ROOT / "code" / "miniwob-plusplus" / "miniwob" / "registration.py"
-PYTHON = Path("/home/hjy/miniconda3/envs/polyskill-dev/bin/python")
+REPO = Path(os.environ.get("POLYSKILL_REPO", Path(__file__).resolve().parents[2])).resolve()
+ROOT = Path(os.environ.get("POLYSKILL_WORKDIR", REPO.parent)).resolve()
+MINIWOB_ROOT = Path(os.environ.get("MINIWOB_ROOT", ROOT / "miniwob-plusplus")).resolve()
+MINIWOB_HTML = Path(os.environ.get("MINIWOB_HTML", MINIWOB_ROOT / "miniwob" / "html")).resolve()
+REGISTRATION = Path(os.environ.get("MINIWOB_REGISTRATION", MINIWOB_ROOT / "miniwob" / "registration.py")).resolve()
+PYTHON = Path(os.environ.get("POLYSKILL_PYTHON", sys.executable)).resolve()
 
 
 def read_json(path: Path, default: Any) -> Any:
@@ -131,7 +132,8 @@ def load_inner_item(summary_path: Path, env_id: str, index: int, elapsed: float,
 
 def write_step_trace(task_dir: Path | None, output_path: Path) -> str | None:
     if task_dir is None or not task_dir.exists():
-        return None
+        output_path.write_text("No trajectory directory was saved for this episode.\n", encoding="utf-8")
+        return str(output_path)
     try:
         from polyskill.trajectory import load_trajectory
 
@@ -161,10 +163,55 @@ def copy_prompt_logs(debug_dir: Path, episode_dir: Path) -> list[str]:
     prompt_dir = episode_dir / "prompts"
     prompt_dir.mkdir(parents=True, exist_ok=True)
     copied = []
+    trace_lines = []
     for src in sorted(debug_dir.glob("executor_debug_*.json")):
         dst = prompt_dir / src.name
         shutil.copy2(src, dst)
         copied.append(str(dst))
+        try:
+            payload = json.loads(src.read_text(encoding="utf-8"))
+        except Exception as exc:
+            trace_lines.append(f"## {src.name}\nCould not read prompt log: {exc!r}\n")
+            continue
+
+        txt_dst = prompt_dir / f"{src.stem}.txt"
+        prompt = str(payload.get("prompt") or "")
+        response = str(payload.get("response") or "")
+        final_action = str(payload.get("final_action") or payload.get("extracted_action") or "")
+        last_action_error = str(payload.get("last_action_error") or "")
+        txt = [
+            f"source: {src.name}",
+            f"kind: {payload.get('kind', '')}",
+            f"goal: {payload.get('goal', '')}",
+            f"subtask: {payload.get('subtask', '')}",
+            f"final_action: {final_action}",
+            f"last_action_error: {last_action_error}",
+            "",
+            "=== response ===",
+            response,
+            "",
+            "=== prompt ===",
+            prompt,
+            "",
+        ]
+        txt_dst.write_text("\n".join(txt), encoding="utf-8")
+        copied.append(str(txt_dst))
+
+        trace_lines.extend(
+            [
+                f"## {src.name}",
+                f"goal: {payload.get('goal', '')}",
+                f"subtask: {payload.get('subtask', '')}",
+                f"final_action: {final_action}",
+                f"last_action_error: {last_action_error}",
+                f"response: {response.replace(chr(10), ' ')[:1000]}",
+                "",
+            ]
+        )
+    if trace_lines:
+        trace_path = episode_dir / "prompt_trace.txt"
+        trace_path.write_text("\n".join(trace_lines), encoding="utf-8")
+        copied.append(str(trace_path))
     return copied
 
 
